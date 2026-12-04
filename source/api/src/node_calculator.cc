@@ -165,3 +165,36 @@ at::Tensor AI2PotNodeCalculator::load_matrix_matrix_inv(std::string maxvol_matri
     auto data = torch::pickle_load(buffer);
     return data.toTensor();
 }
+
+
+const std::string AI2PotNodeCalculator::get_potential_type() {
+    return this->potential_type;
+}
+
+
+const double AI2PotNodeCalculator::get_cutoff() {
+    if (this->potential_type == "AI2Pot-MTP")
+        return this->model.attr("rmax").toDouble();
+    else if (this->potential_type == "AI2Pot-NEP")
+        return this->model.attr("rmax_radial").toDouble();
+    else if (this->potential_type == "AI2Pot-NNMTP")
+        return this->model.attr("rmax").toDouble();
+    else
+        return this->model.attr("rmax").toDouble();
+}
+
+
+const int* AI2PotNodeCalculator::get_type_map() {
+    int *type_map = this->model.attr("type_map_tensor").toTensor().data_ptr<int>();
+    return type_map;
+}
+
+
+const int AI2PotNodeCalculator::get_umax_num_neigh_atoms() {
+    return this->model.attr("umax_num_neigh_atoms").toInt();
+}
+
+
+const bool AI2PotNodeCalculator::fit_virial() {
+    return this->model.attr("fit_virial").toBool();
+}

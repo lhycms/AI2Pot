@@ -42,7 +42,7 @@ public:
 
     torch::autograd::variable_list predict_efv(
         const at::Tensor& binum_tensor,
-        const at::Tensor& nilist_tensor,
+        const at::Tensor& bilist_tensor,
         const at::Tensor& bnumneigh_tensor,
         const at::Tensor& bfirstneigh_tensor,
         const at::Tensor& brcs_tensor,
@@ -71,6 +71,15 @@ public:
 
     at::Tensor load_matrix_matrix_inv(std::string maxvaol_matrix_inv_path);
 
+    const std::string get_potential_type();
+
+    const double get_cutoff();
+    
+    const int* get_type_map();
+
+    const int get_umax_num_neigh_atoms();
+
+    const bool fit_virial();
     
     torch::jit::script::Module model;
     std::string potential_type;

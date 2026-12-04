@@ -295,6 +295,45 @@ TEST_F(AI2PotNodeCalculatorTest, predict_gamma_local)
 }
 
 
+TEST_F(AI2PotNodeCalculatorTest, get_potential_type)
+{
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, device);
+    std::string potential_type = node_calculator.get_potential_type();
+
+    std::cout << "\t1. Potential type = " << potential_type << std::endl;
+}
+
+
+TEST_F(AI2PotNodeCalculatorTest, get_cutoff)
+{
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, device);
+    double cutoff = node_calculator.get_cutoff();
+
+    printf("\t1. cutoff of potential = %.3f\n", cutoff);
+}
+
+
+TEST_F(AI2PotNodeCalculatorTest, get_type_map)
+{
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, device);
+    const int* type_map = node_calculator.get_type_map();
+
+    printf("\t1. type_map:");
+    for (int ii=0; ii<3; ii++)
+        printf("%d, ", type_map[ii]);
+    printf("\n");
+}
+
+
+TEST_F(AI2PotNodeCalculatorTest, get_umax_num_neigh_atoms)
+{
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, device);
+    int umax_num_neigh_atoms = node_calculator.get_umax_num_neigh_atoms();
+
+    printf("\t1. umax_num_neigh_atoms = %d\n", umax_num_neigh_atoms);
+}
+
+
 
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);

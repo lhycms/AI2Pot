@@ -60,12 +60,12 @@ endif()
 
 # 6. Compile test
 if (TORCH_OP)
-    add_executable(node_calculator_test ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_node_calculator.cc)
+    add_executable(test_node_calculator ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_node_calculator.cc)
     
     if (USE_CUDA)
-        target_include_directories(node_calculator_test PRIVATE ${Python_INCLUDE_DIRS})
+        target_include_directories(test_node_calculator PRIVATE ${Python_INCLUDE_DIRS})
         target_link_libraries(
-            node_calculator_test
+            test_node_calculator
             PRIVATE
             gtest gtest_main
             ${TORCH_LIBRARIES}
@@ -89,9 +89,9 @@ if (TORCH_OP)
             nnMtpOp_cuda
             Python::Python)
     else()
-        target_include_directories(node_calculator_test PRIVATE ${TORCH_INCLUDE_DIRS} ${Python_INCLUDE_DIRS})
+        target_include_directories(test_node_calculator PRIVATE ${TORCH_INCLUDE_DIRS} ${Python_INCLUDE_DIRS})
         target_link_libraries(
-            node_calculator_test
+            test_node_calculator
             PRIVATE
             gtest gtest_main
             ${TORCH_LIBRARIES_CPU}
