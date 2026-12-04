@@ -80,7 +80,41 @@ public:
     const int get_umax_num_neigh_atoms();
 
     const bool fit_virial();
+
+    void construct_mlff_input(
+        int nlocal,
+        int nghost);
     
+    // 1.
     torch::jit::script::Module model;
     std::string potential_type;
+
+    // 2.
+    torch::Device device = torch::kCPU;
+    torch::Dtype torch_float_dtype = torch::kFloat32;
+    c10::TensorOptions cpu_int_options = c10::TensorOptions().device(torch::kCPU).dtype(torch::kInt32);
+    c10::TensorOptions cpu_float_options = c10::TensorOptions().device(torch::kCPU).dtype(torch::kFloat32);
+    c10::TensorOptions int_options;
+    c10::TensorOptions float_options;
+
+    // 3.
+    bool tensors_ready = false;
+    int cached_nlocal = -1;
+    int cached_nall = -1;
+
+    at::Tensor binum_tensor_cpu;
+    at::Tensor bilist_tensor_cpu;
+    at::Tensor bnumneigh_tensor_cpu;
+    at::Tensor bfirstneigh_tensor_cpu;
+    at::Tensor brcs_tensor_cpu;
+    at::Tensor btypes_tensor_cpu;
+    at::Tensor bnghost_tensor_cpu;
+
+    at::Tensor binum_tensor;
+    at::Tensor bilist_tensor;
+    at::Tensor bnumneigh_tensor;
+    at::Tensor bfirstneigh_tensor;
+    at::Tensor brcs_tensor;
+    at::Tensor btypes_tensor;
+    at::Tensor bnghost_tensor;
 };  // class : AI2PotCalculator

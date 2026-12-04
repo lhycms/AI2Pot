@@ -18,6 +18,8 @@
     License along with AI2Pot. If not, see <https://www.gnu.org/licenses/>.
 */
 
+#include <torch/torch.h>
+#include <ATen/ATen.h>
 #include <torch/serialize.h>
 
 #include "../include/node_calculator.h"
@@ -29,8 +31,12 @@ AI2PotNodeCalculator::AI2PotNodeCalculator(
 {
     // Step 1.
     this->model = torch::jit::load(pt_path);
-    this->model.to(device);
+    this->device = device;
+    this->model.to(this->device);
     this->model.eval();
+
+    this->int_options = c10::TensorOptions().device(this->device).dtype(torch::kInt32);
+    this->float_options = c10::TensorOptions().device(this->device).dtype(this->torch_float_dtype);
 
     // Step 2.
     if (model.hasattr("mtp_level") && model.hasattr("num_neurons"))
@@ -197,4 +203,51 @@ const int AI2PotNodeCalculator::get_umax_num_neigh_atoms() {
 
 const bool AI2PotNodeCalculator::fit_virial() {
     return this->model.attr("fit_virial").toBool();
+}
+
+
+void AI2PotNodeCalculator::construct_mlff_input(
+    int nlocal,
+    int nghost)
+{
+    int nall = nlocal + nghost;
+    int umax_num_neigh_atoms = this->get_umax_num_neigh_atoms();
+
+    // 1. Malloc tensors
+    if ( !this->tensors_ready || (nlocal != this->cached_nall) || (nall != this->cached_nall) ) {
+        // 1.1. CPU tensors
+        this->binum_tensor_cpu = torch::empty({1}, cpu_int_options);
+        this->bilist_tensor_cpu = torch::empty({1, nlocal}, cpu_int_options);
+        this->bnumneigh_tensor_cpu = torch::empty({1, nlocal}, cpu_int_options);
+        this->bfirstneigh_tensor_cpu = torch::empty({1, nlocal, umax_num_neigh_atoms}, cpu_int_options);
+        this->brcs_tensor_cpu = torch::empty({1, nlocal, umax_num_neigh_atoms, 3}, cpu_float_options);
+        this->btypes_tensor_cpu = torch::empty({1, nall}, cpu_int_options);
+        this->bnghost_tensor_cpu = torch::empty({1}, cpu_int_options);
+
+        // 1.2. GPU tensors
+        this->binum_tensor = torch::empty({1}, this->int_options);
+        this->bilist_tensor = torch::empty({1, nlocal}, this->int_options);
+        this->bnumneigh_tensor = torch::empty({1, nlocal}, this->int_options);
+        this->bfirstneigh_tensor = torch::empty({1, nlocal, umax_num_neigh_atoms}, this->int_options);
+        this->brcs_tensor = torch::empty({1, nlocal, umax_num_neigh_atoms, 3}, this->float_options);
+        this->btypes_tensor = torch::empty({1, nall}, this->int_options);
+        this->bnghost_tensor = torch::empty({1}, this->int_options);
+
+        // 1.3. Cached variable
+        this->tensors_ready = true;
+        this->cached_nlocal = nlocal;
+        this->cached_nall = nall;
+    }
+
+    // 2. Assign tensor on GPU
+
+
+    // 3. Copy to target device (CPU or GPU)
+    this->binum_tensor.copy_(this->binum_tensor_cpu);
+    this->bilist_tensor.copy_(this->bilist_tensor_cpu);
+    this->bnumneigh_tensor.copy_(this->bnumneigh_tensor_cpu);
+    this->bfirstneigh_tensor.copy_(this->bfirstneigh_tensor_cpu);
+    this->brcs_tensor.copy_(this->brcs_tensor_cpu);
+    this->btypes_tensor.copy_(this->btypes_tensor_cpu);
+    this->bnghost_tensor.copy_(this->bnghost_tensor_cpu);
 }
