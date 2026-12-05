@@ -18,7 +18,7 @@ typedef float real;
 class AI2PotNodeCalculatorTest : public ::testing::Test {
 protected:
     std::string pt_path;
-    torch::Device device = torch::kCPU;
+    torch::Device device = torch::kCUDA;
     int node_rank;
 
     int num_atoms;
@@ -368,7 +368,6 @@ TEST_F(AI2PotNodeCalculatorTest, get_umax_num_neigh_atoms)
 }
 
 
-/*
 TEST_F(AI2PotNodeCalculatorTest, construct_mlff_input)
 {
     AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
@@ -388,7 +387,7 @@ TEST_F(AI2PotNodeCalculatorTest, construct_mlff_input)
 
     std::cout << "\t1. bilist_tensor = " << output[1] << std::endl;
 }
-*/
+
 
 
 int main(int argc, char **argv) {

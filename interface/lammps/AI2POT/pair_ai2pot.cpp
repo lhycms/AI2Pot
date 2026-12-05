@@ -396,6 +396,9 @@ void PairAI2Pot::compute(int eflag, int vflag) {
         error->all(FLERR, "AI2Pot: per-atom energy is not supported yet");
     if (vflag_atom)
         error->all(FLERR, "AI2Pot: per-atom virial is not supported yet");
+    bool fit_virial = model.attr("fit_virial").toBool();
+    if (vflag_global && !fit_virial)
+        error->all(FLERR, "AI2Pot: LAMMPS requests virial, but this model does not output virial");
 
     // 1. Construct mlff_input
 //auto start_cpu = std::chrono::high_resolution_clock::now(); // Time
@@ -405,9 +408,6 @@ void PairAI2Pot::compute(int eflag, int vflag) {
     int nlocal = atom->nlocal;
     int nall = atom->nlocal + atom->nghost;
     
-    bool fit_virial = model.attr("fit_virial").toBool();
-    if (vflag_global && !fit_virial)
-        error->all(FLERR, "AI2Pot: LAMMPS requests virial, but this model does not output virial");
 
     // 2. Forward
     torch::NoGradGuard no_grad;

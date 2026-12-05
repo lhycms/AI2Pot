@@ -307,3 +307,67 @@ torch::autograd::variable_list AI2PotNodeCalculator::get_mlff_input()
         this->btypes_tensor,
         this->bnghost_tensor};
 }
+
+
+void AI2PotNodeCalculator::calculate_for_clmp(
+    double &eng_vdwl,
+    double **f,
+    double *virial,
+    int nlocal,
+    int nghost,
+    int eflag_global,
+    int vflag_global)
+{
+    // Step 1.
+    int nall = nlocal + nghost;
+    torch::NoGradGuard no_grad;
+    torch::autograd::variable_list output;
+
+    if (vflag_global) {
+        output = this->predict_efv(
+            binum_tensor,
+            bilist_tensor,
+            bnumneigh_tensor,
+            bfirstneigh_tensor,
+            brcs_tensor,
+            btypes_tensor,
+            bnghost_tensor);
+    } else {
+        output = this->predict_ef(
+            binum_tensor,
+            bilist_tensor,
+            bnumneigh_tensor,
+            bfirstneigh_tensor,
+            brcs_tensor,
+            btypes_tensor,
+            bnghost_tensor);
+    }
+
+    // Step 2. Assign lmp variable
+    at::Tensor betot_tensor = output[0].to(c10::kCPU, this->torch_float_dtype);
+    at::Tensor bforce_tensor = output[1].to(c10::kCPU, this->torch_float_dtype);
+    at::Tensor bvirial_tensor;
+    if (vflag_global)
+        bvirial_tensor = output[2].to(c10::kCPU, this->torch_float_dtype);
+    
+    // Step 2.1. force
+    float *bforce_ptr = bforce_tensor.data_ptr<float>();
+    for (int ii=0; ii<nall; ii++)
+        for (int aa=0; aa<3; aa++)
+            f[ii][aa] += (double)bforce_ptr[ii*3 + aa];
+    
+    // Step 2.2. Energy
+    if (eflag_global)
+        eng_vdwl += (double)betot_tensor[0].item<float>();
+    
+    // Step 2.3. Virial
+    if (vflag_global) {
+        float *bvirial_ptr = bvirial_tensor.data_ptr<float>();
+        virial[0] += (double)bvirial_ptr[0];
+        virial[1] += (double)bvirial_ptr[4];
+        virial[2] += (double)bvirial_ptr[8];
+        virial[3] += (double)bvirial_ptr[1];
+        virial[4] += (double)bvirial_ptr[2];
+        virial[5] += (double)bvirial_ptr[5];
+    }
+}

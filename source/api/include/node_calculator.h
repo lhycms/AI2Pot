@@ -18,6 +18,9 @@
     License along with AI2Pot. If not, see <https://www.gnu.org/licenses/>.
 */
 
+#ifndef AI2POT_NODE_CALCULATOR
+#define AI2POT_NODE_CALCULATOR
+
 #include <torch/torch.h>
 #include <ATen/ATen.h>
 #include <torch/script.h>
@@ -93,6 +96,15 @@ public:
         int NEIGHMASK);
     
     torch::autograd::variable_list get_mlff_input();
+
+    void calculate_for_clmp(
+        double &eng_vdwl,
+        double **f,
+        double *virial,
+        int nlocal,
+        int nghost,
+        int eflag_global,
+        int vflag_global);
     
     // 1.
     torch::jit::script::Module model;
@@ -127,3 +139,5 @@ public:
     at::Tensor btypes_tensor;
     at::Tensor bnghost_tensor;
 };  // class : AI2PotCalculator
+
+#endif
