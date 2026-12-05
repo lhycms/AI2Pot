@@ -30,6 +30,8 @@
 class AI2PotNodeCalculator
 {
 public:
+    AI2PotNodeCalculator() = default;
+
     AI2PotNodeCalculator(
         std::string pt_path,
         int node_rank);

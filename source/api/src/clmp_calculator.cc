@@ -20,8 +20,8 @@
 
 #include <string>
 
-#include "./node_calculator.h"
-#include "./clmp_calculator.h"
+#include "../include/node_calculator.h"
+#include "../include/clmp_calculator.h"
 
 
 AI2PotClmpCalculator::AI2PotClmpCalculator(
