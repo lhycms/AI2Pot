@@ -21,7 +21,9 @@
 #ifndef AI2POT_CLMP_CALCULATOR
 #define AI2POT_CLMP_CALCULATOR
 
-#include "./node_calculator.h"
+
+// Forward declaration
+class AI2PotNodeCalculator;
 
 
 class AI2PotClmpCalculator {
@@ -29,6 +31,8 @@ public:
     AI2PotClmpCalculator(
         std::string pt_path,
         int node_rank);
+
+    ~AI2PotClmpCalculator();
     
     void construct_mlff_input(
         int nlocal,
@@ -50,7 +54,7 @@ public:
         int eflag_global,
         int vflag_global);
 
-    AI2PotNodeCalculator ai2pot_node_calculator;
+    AI2PotNodeCalculator* ai2pot_node_calculator_ptr;
 };   // class : Ai2PotClmpCalculator
 
 

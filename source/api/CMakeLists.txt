@@ -118,5 +118,4 @@ if (TORCH_OP)
                           clmp_calculator
                           gtest
                           gtest_main)
-    target_include_directories(test_clmp_calculator PRIVATE ${TORCH_INCLUDE_DIRS})
 endif()

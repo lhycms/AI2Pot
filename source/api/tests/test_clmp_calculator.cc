@@ -1,7 +1,4 @@
 #include <gtest/gtest.h>
-#include <torch/torch.h>
-#include <ATen/ATen.h>
-#include <torch/script.h>
 #include <stdio.h>
 #include <iostream>
 #include <string>
@@ -18,7 +15,6 @@ typedef float real;
 class AI2PotClmpCalculatorTest : public ::testing::Test {
 protected:
     std::string pt_path;
-    torch::Device device = torch::kCUDA;
     int node_rank;
 
     int num_atoms;
@@ -45,7 +41,12 @@ protected:
     ai2pot::Structure<real> structure;
     ai2pot::NeighborList<real> neighbor_list;
 
-    std::string maxvol_matrix_inv_path;
+    double eng_vdwl;
+    double **f;
+    double virial[6];
+    int eflag_global;
+    int vflag_global;
+
 
     static void SetUpTestSuite() {
         std::cout << "AI2PotClmpCalculatorTest (TestSuite) is setting up...\n";
@@ -58,7 +59,6 @@ protected:
     void SetUp() override {
         node_rank = 0;
         pt_path = "/data/home/liuhanyu/mycode/AI2Pot/test/test_data/lmp_api/ai2pot_libtorch.pt";
-        maxvol_matrix_inv_path = "/data/home/liuhanyu/mycode/AI2Pot/test/test_data/lmp_api/maxvol_matrix_inv.pt";
 
         // Establish neighbor list
         num_atoms = 12;
@@ -171,6 +171,19 @@ protected:
         for (int ii=0; ii<inum; ii++)
             for (int aa=0; aa<3; aa++)
                 x[ii][aa] = structure.get_cart_coords()[ii][aa];
+        
+
+        eng_vdwl = 0;
+        f = (double**)malloc(sizeof(double*) * inum);
+        for (int ii=0; ii<inum; ii++) {
+            f[ii] = (double*)malloc(sizeof(double) * 3);
+            memset(f[ii], 0, sizeof(double) * 3);
+        }
+        for (int ii=0; ii<6; ii++)
+            virial[ii] = 0;
+        
+        eflag_global = 1;
+        vflag_global = 1;
     }
 
     void TearDown() override {
@@ -190,7 +203,28 @@ protected:
 
 TEST_F(AI2PotClmpCalculatorTest, constructor)
 {
+    AI2PotClmpCalculator ai2pot_clmp_calculator = AI2PotClmpCalculator(pt_path, 0);
+    ai2pot_clmp_calculator.construct_mlff_input(
+        inum,
+        ilist,
+        numneigh,
+        firstneigh_2d,
+        x,
+        types,
+        nghost,
+        lmp2model_index,
+        NEIGHMASK);
     
+    ai2pot_clmp_calculator.find_for_clmp(
+        eng_vdwl,
+        f,
+        virial,
+        inum,
+        nghost,
+        eflag_global,
+        vflag_global);
+    
+    printf("\t1. eng_vdwl = %.3f\n", eng_vdwl);
 }
 
 

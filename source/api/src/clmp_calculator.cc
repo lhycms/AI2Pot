@@ -28,9 +28,13 @@ AI2PotClmpCalculator::AI2PotClmpCalculator(
     std::string pt_path,
     int node_rank)
 {
-    this->ai2pot_node_calculator = AI2PotNodeCalculator(
+    this->ai2pot_node_calculator_ptr = new AI2PotNodeCalculator(
         pt_path,
         node_rank);
+}
+
+AI2PotClmpCalculator::~AI2PotClmpCalculator() {
+    delete this->ai2pot_node_calculator_ptr;
 }
 
 
@@ -45,7 +49,7 @@ void AI2PotClmpCalculator::construct_mlff_input(
     int *lmp2model_index,
     int NEIGHMASK)
 {
-    this->ai2pot_node_calculator.construct_mlff_input(
+    this->ai2pot_node_calculator_ptr->construct_mlff_input(
         nlocal,
         ilist,
         numneigh,
@@ -67,7 +71,7 @@ void AI2PotClmpCalculator::find_for_clmp(
     int eflag_global,
     int vflag_global)
 {
-    this->ai2pot_node_calculator.calculate_for_clmp(
+    this->ai2pot_node_calculator_ptr->calculate_for_clmp(
         eng_vdwl,
         f,
         virial,
