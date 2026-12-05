@@ -21,17 +21,24 @@
 #include <torch/torch.h>
 #include <ATen/ATen.h>
 #include <torch/serialize.h>
+#include <c10/cuda/CUDAFunctions.h>
 
 #include "../include/node_calculator.h"
 
 
 AI2PotNodeCalculator::AI2PotNodeCalculator(
     std::string pt_path,
-    torch::Device device)
+    int node_rank)
 {
+    // Step 0.
+    torch::jit::getExecutorMode() = false;
+    if (torch::cuda::is_available()) {
+        this->device = torch::Device(torch::kCUDA, node_rank);
+        c10::cuda::set_device(this->device.index());
+    }
+
     // Step 1.
     this->model = torch::jit::load(pt_path);
-    this->device = device;
     this->model.to(this->device);
     this->model.eval();
 
@@ -169,7 +176,7 @@ at::Tensor AI2PotNodeCalculator::load_matrix_matrix_inv(std::string maxvol_matri
         std::istreambuf_iterator<char>()
     );
     auto data = torch::pickle_load(buffer);
-    return data.toTensor();
+    return data.toTensor().to(this->torch_float_dtype).to(this->device);
 }
 
 
@@ -191,7 +198,10 @@ const double AI2PotNodeCalculator::get_cutoff() {
 
 
 const int* AI2PotNodeCalculator::get_type_map() {
-    int *type_map = this->model.attr("type_map_tensor").toTensor().data_ptr<int>();
+    int *type_map = this->model.attr("type_map_tensor")
+                        .toTensor()
+                        .to(this->cpu_int_options)
+                        .data_ptr<int>();
     return type_map;
 }
 
@@ -208,7 +218,14 @@ const bool AI2PotNodeCalculator::fit_virial() {
 
 void AI2PotNodeCalculator::construct_mlff_input(
     int nlocal,
-    int nghost)
+    int *ilist,
+    int *numneigh,
+    int **firstneigh,
+    double **x,
+    int *types,
+    int nghost,
+    int *lmp2model_index,
+    int NEIGHMASK)
 {
     int nall = nlocal + nghost;
     int umax_num_neigh_atoms = this->get_umax_num_neigh_atoms();
@@ -240,7 +257,33 @@ void AI2PotNodeCalculator::construct_mlff_input(
     }
 
     // 2. Assign tensor on GPU
+    int *inum_cpu_ptr = binum_tensor_cpu.data_ptr<int>();
+    int *ilist_cpu = bilist_tensor_cpu.data_ptr<int>();
+    int *numneigh_cpu = bnumneigh_tensor_cpu.data_ptr<int>();
+    int *firstneigh_cpu = bfirstneigh_tensor_cpu.data_ptr<int>();
+    float *rcs_cpu = brcs_tensor_cpu.data_ptr<float>();
+    int *types_cpu = btypes_tensor_cpu.data_ptr<int>();
+    int *nghost_cpu_ptr = bnghost_tensor_cpu.data_ptr<int>();
 
+    inum_cpu_ptr[0] = nlocal;
+    nghost_cpu_ptr[0] = nghost;
+    for (int ii=0; ii<nlocal; ii++) {
+        int center_idx = ilist[ii];
+        ilist_cpu[ii] = ilist[ii];
+        numneigh_cpu[center_idx] = numneigh[center_idx];
+
+        for (int jj=0; jj<numneigh[center_idx]; jj++) {
+            int neigh_idx = firstneigh[center_idx][jj] & NEIGHMASK;
+            firstneigh_cpu[center_idx*umax_num_neigh_atoms + jj] = neigh_idx;
+
+            rcs_cpu[center_idx*umax_num_neigh_atoms*3 + jj*3 + 0] = x[neigh_idx][0] - x[center_idx][0];
+            rcs_cpu[center_idx*umax_num_neigh_atoms*3 + jj*3 + 1] = x[neigh_idx][1] - x[center_idx][1];
+            rcs_cpu[center_idx*umax_num_neigh_atoms*3 + jj*3 + 2] = x[neigh_idx][2] - x[center_idx][2];
+        }
+    }
+
+    for (int ii=0; ii<nall; ii++)
+        types_cpu[ii] = lmp2model_index[types[ii]];
 
     // 3. Copy to target device (CPU or GPU)
     this->binum_tensor.copy_(this->binum_tensor_cpu);
@@ -250,4 +293,17 @@ void AI2PotNodeCalculator::construct_mlff_input(
     this->brcs_tensor.copy_(this->brcs_tensor_cpu);
     this->btypes_tensor.copy_(this->btypes_tensor_cpu);
     this->bnghost_tensor.copy_(this->bnghost_tensor_cpu);
+}
+
+
+torch::autograd::variable_list AI2PotNodeCalculator::get_mlff_input()
+{
+    return {
+        this->binum_tensor,
+        this->bilist_tensor,
+        this->bnumneigh_tensor,
+        this->bfirstneigh_tensor,
+        this->brcs_tensor,
+        this->btypes_tensor,
+        this->bnghost_tensor};
 }

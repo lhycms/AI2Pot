@@ -29,7 +29,7 @@ class AI2PotNodeCalculator
 public:
     AI2PotNodeCalculator(
         std::string pt_path,
-        torch::Device device);
+        int node_rank);
 
     torch::autograd::variable_list predict_ef(
         const at::Tensor& binum_tensor,
@@ -83,7 +83,16 @@ public:
 
     void construct_mlff_input(
         int nlocal,
-        int nghost);
+        int *ilist,
+        int *numneigh,
+        int **firstneigh,
+        double **x,
+        int *types,
+        int nghost,
+        int *lmp2model_index,
+        int NEIGHMASK);
+    
+    torch::autograd::variable_list get_mlff_input();
     
     // 1.
     torch::jit::script::Module model;

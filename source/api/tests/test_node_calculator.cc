@@ -12,12 +12,14 @@
 
 
 typedef float real;
+#define NEIGHMASK 0x1FFFFFFF
 
 
 class AI2PotNodeCalculatorTest : public ::testing::Test {
 protected:
     std::string pt_path;
     torch::Device device = torch::kCPU;
+    int node_rank;
 
     int num_atoms;
     real basis_vectors[3][3];
@@ -36,17 +38,9 @@ protected:
     real *rcs;
     int *types;
     int nghost;
-
-    at::Tensor binum_tensor;
-    at::Tensor bilist_tensor;
-    at::Tensor bnumneigh_tensor;
-    at::Tensor bfirstneigh_tensor;
-    at::Tensor brcs_tensor;
-    at::Tensor btypes_tensor;
-    at::Tensor bnghost_tensor;
-
-    c10::TensorOptions int_options;
-    c10::TensorOptions float_options;
+    int *lmp2model_index;
+    int **firstneigh_2d;
+    double **x;
 
     ai2pot::Structure<real> structure;
     ai2pot::NeighborList<real> neighbor_list;
@@ -62,6 +56,7 @@ protected:
     }
 
     void SetUp() override {
+        node_rank = 0;
         pt_path = "/data/home/liuhanyu/mycode/AI2Pot/test/test_data/lmp_api/ai2pot_libtorch.pt";
         maxvol_matrix_inv_path = "/data/home/liuhanyu/mycode/AI2Pot/test/test_data/lmp_api/maxvol_matrix_inv.pt";
 
@@ -157,38 +152,25 @@ protected:
             types,
             nghost,
             umax_num_neigh_atoms);
+
+        lmp2model_index = (int*)malloc(sizeof(int) * 3);
+        lmp2model_index[0] = 0;
+        lmp2model_index[1] = 1;
+        lmp2model_index[2] = 2;
         
-        int_options = c10::TensorOptions().dtype(torch::kInt32).device(device);
-        float_options = c10::TensorOptions().dtype(torch::kFloat32).device(device);
-        binum_tensor = torch::zeros({1}, int_options);
-        bilist_tensor = torch::zeros({1, inum}, int_options);
-        bnumneigh_tensor = torch::zeros({1, inum}, int_options);
-        bfirstneigh_tensor = torch::zeros({1, inum, umax_num_neigh_atoms}, int_options);
-        brcs_tensor = torch::zeros({1, inum, umax_num_neigh_atoms, 3}, float_options);
-        btypes_tensor = torch::zeros({1, inum}, int_options);
-        bnghost_tensor = torch::zeros({1}, int_options);
-
-        int *binum_ptr = binum_tensor.data_ptr<int>();
-        int *bilist_ptr = bilist_tensor.data_ptr<int>();
-        int *bnumneigh_ptr = bnumneigh_tensor.data_ptr<int>();
-        int *bfirstneigh_ptr = bfirstneigh_tensor.data_ptr<int>();
-        float *brcs_ptr = brcs_tensor.data_ptr<float>();
-        int *btypes_ptr = btypes_tensor.data_ptr<int>();
-        int *bnghost_ptr = bnghost_tensor.data_ptr<int>();
-
-        binum_ptr[0] = inum;
-        for (int ii=0; ii<inum; ii++) {
-            bilist_ptr[ii] = ilist[ii];
-            bnumneigh_ptr[ii] = numneigh[ii];
-            btypes_ptr[ii] = types[ii];
-
-            for (int jj=0; jj<umax_num_neigh_atoms; jj++) {
-                bfirstneigh_ptr[ii*umax_num_neigh_atoms + jj] = firstneigh[ii*umax_num_neigh_atoms + jj];
-                brcs_ptr[ii*umax_num_neigh_atoms*3 + jj*3 + 0] = rcs[ii*umax_num_neigh_atoms*3 + jj*3 + 0];
-                brcs_ptr[ii*umax_num_neigh_atoms*3 + jj*3 + 1] = rcs[ii*umax_num_neigh_atoms*3 + jj*3 + 1];
-                brcs_ptr[ii*umax_num_neigh_atoms*3 + jj*3 + 2] = rcs[ii*umax_num_neigh_atoms*3 + jj*3 + 2];
-            }
-        }
+        firstneigh_2d = (int **)malloc(sizeof(int*) * inum);
+        for (int ii=0; ii<inum; ii++)
+            firstneigh_2d[ii] = (int*)malloc(sizeof(int) * umax_num_neigh_atoms);
+        for (int ii=0; ii<inum; ii++)
+            for (int jj=0; jj<numneigh[ii]; jj++)
+                firstneigh_2d[ii][jj] = firstneigh[ii*umax_num_neigh_atoms + jj];
+        
+        x = (double **)malloc(sizeof(double*) * inum);
+        for (int ii=0; ii<inum; ii++)
+            x[ii] = (double*)malloc(sizeof(double) * 3);
+        for (int ii=0; ii<inum; ii++)
+            for (int aa=0; aa<3; aa++)
+                x[ii][aa] = structure.get_cart_coords()[ii][aa];
     }
 
     void TearDown() override {
@@ -197,28 +179,44 @@ protected:
         free(firstneigh);
         free(rcs);
         free(types);
+        free(lmp2model_index);
+
+        for (int ii=0; ii<inum; ii++)
+            free(firstneigh_2d[ii]);
+        free(firstneigh_2d);
     }
 };  // class : AI2PotNodeCalculatortest
 
 
 TEST_F(AI2PotNodeCalculatorTest, constructor)
 {
-    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, device);
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
     std::cout << node_calculator.potential_type << std::endl;
 }
 
 
 TEST_F(AI2PotNodeCalculatorTest, predict_ef)
 {
-    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, device);
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
+    node_calculator.construct_mlff_input(
+        inum,
+        ilist,
+        numneigh,
+        firstneigh_2d,
+        x,
+        types,
+        nghost,
+        lmp2model_index,
+        NEIGHMASK);
+    torch::autograd::variable_list nblist_info = node_calculator.get_mlff_input();
     torch::autograd::variable_list output = node_calculator.predict_ef(
-        binum_tensor,
-        bilist_tensor,
-        bnumneigh_tensor,
-        bfirstneigh_tensor,
-        brcs_tensor,
-        btypes_tensor,
-        bnghost_tensor);
+        nblist_info[0],
+        nblist_info[1],
+        nblist_info[2],
+        nblist_info[3],
+        nblist_info[4],
+        nblist_info[5],
+        nblist_info[6]);
     
     at::Tensor betot_tensor = output[0];
     at::Tensor bforce_tensor = output[1];
@@ -229,15 +227,26 @@ TEST_F(AI2PotNodeCalculatorTest, predict_ef)
 
 TEST_F(AI2PotNodeCalculatorTest, predict_efv)
 {
-    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, device);
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
+    node_calculator.construct_mlff_input(
+        inum,
+        ilist,
+        numneigh,
+        firstneigh_2d,
+        x,
+        types,
+        nghost,
+        lmp2model_index,
+        NEIGHMASK);
+    torch::autograd::variable_list nblist_info = node_calculator.get_mlff_input();
     torch::autograd::variable_list output = node_calculator.predict_efv(
-        binum_tensor,
-        bilist_tensor,
-        bnumneigh_tensor,
-        bfirstneigh_tensor,
-        brcs_tensor,
-        btypes_tensor,
-        bnghost_tensor);
+        nblist_info[0],
+        nblist_info[1],
+        nblist_info[2],
+        nblist_info[3],
+        nblist_info[4],
+        nblist_info[5],
+        nblist_info[6]);
     
     at::Tensor betot_tensor = output[0];
     at::Tensor bforce_tensor = output[1];
@@ -247,9 +256,10 @@ TEST_F(AI2PotNodeCalculatorTest, predict_efv)
 }
 
 
+
 TEST_F(AI2PotNodeCalculatorTest, load_maxvol_matrix_inv)
 {
-    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, device);
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
     at::Tensor maxvol_matrix_inv_tensor = node_calculator.load_matrix_matrix_inv(maxvol_matrix_inv_path);
     std::cout << maxvol_matrix_inv_tensor.sizes() << std::endl;
 }
@@ -258,36 +268,59 @@ TEST_F(AI2PotNodeCalculatorTest, load_maxvol_matrix_inv)
 
 TEST_F(AI2PotNodeCalculatorTest, predict_gamma_global)
 {
-    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, device);
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
+    node_calculator.construct_mlff_input(
+        inum,
+        ilist,
+        numneigh,
+        firstneigh_2d,
+        x,
+        types,
+        nghost,
+        lmp2model_index,
+        NEIGHMASK);
+    torch::autograd::variable_list nblist_info = node_calculator.get_mlff_input();
     at::Tensor maxvol_matrix_inv_tensor = node_calculator.load_matrix_matrix_inv(maxvol_matrix_inv_path);
 
     torch::autograd::variable_list output = node_calculator.predict_gamma_gloal(
-        binum_tensor,
-        bilist_tensor,
-        bnumneigh_tensor,
-        bfirstneigh_tensor,
-        brcs_tensor,
-        btypes_tensor,
-        bnghost_tensor,
+        nblist_info[0],
+        nblist_info[1],
+        nblist_info[2],
+        nblist_info[3],
+        nblist_info[4],
+        nblist_info[5],
+        nblist_info[6],
         maxvol_matrix_inv_tensor);
     
     std::cout << output[0] << std::endl;
 }
 
 
+
 TEST_F(AI2PotNodeCalculatorTest, predict_gamma_local)
 {
-    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, device);
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
+    node_calculator.construct_mlff_input(
+        inum,
+        ilist,
+        numneigh,
+        firstneigh_2d,
+        x,
+        types,
+        nghost,
+        lmp2model_index,
+        NEIGHMASK);
+    torch::autograd::variable_list nblist_info = node_calculator.get_mlff_input();
     at::Tensor maxvol_matrix_inv_tensor = node_calculator.load_matrix_matrix_inv(maxvol_matrix_inv_path);
 
     torch::autograd::variable_list output = node_calculator.predict_gamma_local(
-        binum_tensor,
-        bilist_tensor,
-        bnumneigh_tensor,
-        bfirstneigh_tensor,
-        brcs_tensor,
-        btypes_tensor,
-        bnghost_tensor,
+        nblist_info[0],
+        nblist_info[1],
+        nblist_info[2],
+        nblist_info[3],
+        nblist_info[4],
+        nblist_info[5],
+        nblist_info[6],
         maxvol_matrix_inv_tensor);
     
     std::cout << output[0] << std::endl;    
@@ -295,9 +328,10 @@ TEST_F(AI2PotNodeCalculatorTest, predict_gamma_local)
 }
 
 
+
 TEST_F(AI2PotNodeCalculatorTest, get_potential_type)
 {
-    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, device);
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
     std::string potential_type = node_calculator.get_potential_type();
 
     std::cout << "\t1. Potential type = " << potential_type << std::endl;
@@ -306,7 +340,7 @@ TEST_F(AI2PotNodeCalculatorTest, get_potential_type)
 
 TEST_F(AI2PotNodeCalculatorTest, get_cutoff)
 {
-    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, device);
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
     double cutoff = node_calculator.get_cutoff();
 
     printf("\t1. cutoff of potential = %.3f\n", cutoff);
@@ -315,7 +349,7 @@ TEST_F(AI2PotNodeCalculatorTest, get_cutoff)
 
 TEST_F(AI2PotNodeCalculatorTest, get_type_map)
 {
-    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, device);
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
     const int* type_map = node_calculator.get_type_map();
 
     printf("\t1. type_map:");
@@ -327,12 +361,34 @@ TEST_F(AI2PotNodeCalculatorTest, get_type_map)
 
 TEST_F(AI2PotNodeCalculatorTest, get_umax_num_neigh_atoms)
 {
-    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, device);
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
     int umax_num_neigh_atoms = node_calculator.get_umax_num_neigh_atoms();
 
     printf("\t1. umax_num_neigh_atoms = %d\n", umax_num_neigh_atoms);
 }
 
+
+/*
+TEST_F(AI2PotNodeCalculatorTest, construct_mlff_input)
+{
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
+    
+    node_calculator.construct_mlff_input(
+        inum,
+        ilist,
+        numneigh,
+        firstneigh_2d,
+        x,
+        types,
+        nghost,
+        lmp2model_index,
+        NEIGHMASK);
+    
+    torch::autograd::variable_list output = node_calculator.get_mlff_input();
+
+    std::cout << "\t1. bilist_tensor = " << output[1] << std::endl;
+}
+*/
 
 
 int main(int argc, char **argv) {
