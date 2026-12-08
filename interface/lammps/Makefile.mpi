@@ -7,57 +7,11 @@ SHELL = /bin/sh
 # specify flags and libraries needed for your compiler
 
 CC =		mpicxx
-### Modify by AI2Pot
-CCFLAGS =	-g -O3 -std=c++17 -D_GLIBCXX_USE_CXX11_ABI=0
-CCFLAGS += -I$(TORCH_ROOT)/include
-CCFLAGS += -I$(TORCH_ROOT)/include/torch/csrc/api/include
-CCFLAGS += $(shell python3-config --embed --includes)
-### Modify by AI2Pot
 SHFLAGS =	-fPIC
 DEPFLAGS =	-M
 
 LINK =		mpicxx
 LINKFLAGS =	-g -O3 -std=c++17
-### Modify by AI2Pot
-TORCH_LIBDIR = $(TORCH_ROOT)/lib
-TORCH_HAS_CUDA := $(shell test -f $(TORCH_LIBDIR)/libtorch_cuda.so && echo 1 || echo 0)
-
-LIB =
-LIB += -L$(TORCH_ROOT)/lib
-LIB += -Wl,-rpath,$(TORCH_ROOT)/lib
-LIB += -Wl,--no-as-needed
-LIB += -ltorch
-LIB += -ltorch_cpu
-LIB += -lc10
-
-ifeq ($(TORCH_HAS_CUDA),1)
-LIB += -ltorch_cuda
-LIB += -lc10_cuda
-endif
-
-LIB += -L$(AI2POT_ROOT)/_lib
-LIB += -Wl,-rpath,$(AI2POT_ROOT)/_lib
-LIB += -lmtpr_bind_cpu
-LIB += -lmtpParamOp
-LIB += -llinearMtpOp_cpu
-LIB += -lnep_bind_cpu
-LIB += -lnepOp_cpu
-LIB += -lnnmtp_bind_cpu
-LIB += -lmtpParamOp_nnMtp
-LIB += -lnnMtpOp_cpu
-
-ifeq ($(TORCH_HAS_CUDA),1)
-LIB += -lmtpr_bind_cuda
-LIB += -llinearMtpOp_cuda
-LIB += -lnep_bind_cuda
-LIB += -lnepOp_cuda
-LIB += -lnnmtp_bind_cuda
-LIB += -lnnMtpOp_cuda
-endif
-
-LIB += $(shell python3-config --embed --ldflags)
-LIB += -Wl,-rpath,$(CONDA_PREFIX)/lib
-### Modify by AI2Pot
 SIZE =		size
 
 ARCHIVE =	ar
@@ -145,6 +99,8 @@ vpath %.h ..
 
 # Link target
 
+include ../MAKE/ai2pot.mk
+
 $(EXE): main.o $(LMPLIB) $(EXTRA_LINK_DEPENDS)
 	$(LINK) $(LINKFLAGS) main.o $(EXTRA_PATH) $(LMPLINK) $(EXTRA_LIB) $(LIB) -o $@
 	$(SIZE) $@
@@ -161,7 +117,7 @@ $(SHLIB): $(OBJ) $(EXTRA_LINK_DEPENDS)
 	$(CC) $(CCFLAGS) $(SHFLAGS) $(SHLIBFLAGS) $(EXTRA_PATH) -o ../$(SHLIB) \
 		$(OBJ) $(EXTRA_LIB) $(LIB)
 	@rm -f $(SHLIB)
-	@ln -s ../$(SHLIB) $(SHLIB)
+	@ln -s ../$(SHLIB) $(SHLIB)#
 
 # Compilation rules
 

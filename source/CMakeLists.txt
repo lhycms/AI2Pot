@@ -22,7 +22,11 @@ if (APPLE)
     set(CMAKE_INSTALL_RPATH "@loader_path")
 else()
     set(CMAKE_BUILD_RPATH "$ORIGIN")    # For developers
-    set(CMAKE_INSTALL_RPATH "$ORIGIN")  # For users
+    set(CMAKE_INSTALL_RPATH
+        "$ORIGIN"
+        "$ORIGIN/../../torch/lib"
+        "$ORIGIN/../../../.."
+    )
 endif()
 
 # Debug
@@ -55,7 +59,7 @@ endif()
 ## 2.2. pybind11
 find_package(
     Python
-    COMPONENTS Interpreter Development.Module
+    COMPONENTS Interpreter Development
     REQUIRED)
 set(PYBIND11_FINDPYTHON ON)
 
@@ -123,6 +127,8 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/descriptor/nep)
 #add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/descriptor/ace)
 
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/gst)
+
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/api)
 
 
 # 7. Copy
@@ -200,6 +206,11 @@ if (TORCH_OP)
                 #
                 nep_torch_launcher
                 nep_loss_torch_launcher
+
+                #
+                node_calculator
+                clmp_calculator
+                #
             LIBRARY DESTINATION ai2pot/_lib
         )
     else()
@@ -240,6 +251,10 @@ if (TORCH_OP)
                 nep_bind_cpu
                 #
 
+                #
+                node_calculator
+                clmp_calculator
+                #
             LIBRARY DESTINATION ai2pot/_lib
         )
     endif()
