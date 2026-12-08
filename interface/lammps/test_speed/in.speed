@@ -5,7 +5,7 @@ boundary        p p p
 read_data       data.gst
 replicate       7 7 7
 
-pair_style      ai2pot ./mtp_ai2pot_libtorch.pt
+pair_style      ai2pot ./ai2pot_libtorch.pt
 pair_coeff      * * Ge Sb Te
 
 neighbor        2.0 bin
