@@ -43,6 +43,11 @@ AI2PotClmpCalculator::AI2PotClmpCalculator(
         pt_path,
         node_rank,
         maxvol_matrix_inv_path);
+
+    if (this->get_potential_type() != "AI2POT-MTP") {
+        throw std::runtime_error("D-optimality-based active learning is only supported for MTP.");
+        std::exit(EXIT_FAILURE);
+    }
 }
 
 
@@ -115,11 +120,13 @@ const std::string AI2PotClmpCalculator::get_device_str() {
     return this->ai2pot_node_calculator_ptr->device.str();
 }
 
+
 const int *AI2PotClmpCalculator::get_type_map() {
     const int *type_map = this->ai2pot_node_calculator_ptr->get_type_map();
 
     return type_map;
 }
+
 
 const int AI2PotClmpCalculator::get_ntypes_in_model() {
     return this->ai2pot_node_calculator_ptr->model.attr("type_map_tensor").toTensor().size(0);
