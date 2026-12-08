@@ -33,6 +33,19 @@ AI2PotClmpCalculator::AI2PotClmpCalculator(
         node_rank);
 }
 
+
+AI2PotClmpCalculator::AI2PotClmpCalculator(
+    std::string pt_path,
+    int node_rank,
+    std::string maxvol_matrix_inv_path)
+{
+    this->ai2pot_node_calculator_ptr = new AI2PotNodeCalculator(
+        pt_path,
+        node_rank,
+        maxvol_matrix_inv_path);
+}
+
+
 AI2PotClmpCalculator::~AI2PotClmpCalculator() {
     delete this->ai2pot_node_calculator_ptr;
 }
@@ -79,6 +92,17 @@ void AI2PotClmpCalculator::find_for_clmp(
         nghost,
         eflag_global,
         vflag_global);
+}
+
+
+void AI2PotClmpCalculator::find_local_gamma_for_clmp(double &local_gamma)
+{
+    this->ai2pot_node_calculator_ptr->calculate_local_gamma_for_clmp(local_gamma);
+}
+
+
+void AI2PotClmpCalculator::find_global_gamma_for_clmp(double &global_gamma) {
+    this->ai2pot_node_calculator_ptr->calculate_global_gamma_for_clmp(global_gamma);
 }
 
 

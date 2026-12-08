@@ -15,6 +15,7 @@ typedef float real;
 class AI2PotClmpCalculatorTest : public ::testing::Test {
 protected:
     std::string pt_path;
+    std::string maxvol_matrix_inv_path;
     int node_rank;
 
     int num_atoms;
@@ -59,6 +60,7 @@ protected:
     void SetUp() override {
         node_rank = 0;
         pt_path = "/data/home/liuhanyu/mycode/AI2Pot/test/test_data/lmp_api/ai2pot_libtorch.pt";
+        maxvol_matrix_inv_path = "/data/home/liuhanyu/mycode/AI2Pot/test/test_data/lmp_api/maxvol_matrix_inv.pt";
 
         // Establish neighbor list
         num_atoms = 12;
@@ -242,6 +244,46 @@ TEST_F(AI2PotClmpCalculatorTest, constructor)
     printf("\t1.8. ntypes_in_model = %d\n", ai2pot_clmp_calculator.get_ntypes_in_model());
     printf("\t1.9. umax_num_neigh_atoms = %d\n", ai2pot_clmp_calculator.get_umax_num_neigh_atoms());
     printf("\t1.10 cutoff of model = %.3f\n", ai2pot_clmp_calculator.get_cutoff());
+}
+
+
+TEST_F(AI2PotClmpCalculatorTest, find_global_gamma_for_clmp)
+{
+    AI2PotClmpCalculator ai2pot_clmp_calculator = AI2PotClmpCalculator(pt_path, 0, maxvol_matrix_inv_path);
+    ai2pot_clmp_calculator.construct_mlff_input(
+        inum,
+        ilist,
+        numneigh,
+        firstneigh_2d,
+        x,
+        types,
+        nghost,
+        lmp2model_index,
+        NEIGHMASK);
+    
+    double global_gamma;
+    ai2pot_clmp_calculator.find_global_gamma_for_clmp(global_gamma);
+    printf("\t1.1. global gamma = %.3f\n", global_gamma);
+}
+
+
+TEST_F(AI2PotClmpCalculatorTest, find_local_gamma_for_clmp)
+{
+    AI2PotClmpCalculator ai2pot_clmp_calculator = AI2PotClmpCalculator(pt_path, 0, maxvol_matrix_inv_path);
+    ai2pot_clmp_calculator.construct_mlff_input(
+        inum,
+        ilist,
+        numneigh,
+        firstneigh_2d,
+        x,
+        types,
+        nghost,
+        lmp2model_index,
+        NEIGHMASK);
+    
+    double local_gamma;
+    ai2pot_clmp_calculator.find_local_gamma_for_clmp(local_gamma);
+    printf("\t1.1. local gamma = %.3f\n", local_gamma);
 }
 
 

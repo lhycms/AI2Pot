@@ -35,6 +35,11 @@ public:
     AI2PotNodeCalculator(
         std::string pt_path,
         int node_rank);
+    
+    AI2PotNodeCalculator(
+        std::string pt_path,
+        int node_rank,
+        std::string maxvol_matrix_inv_path);
 
     torch::autograd::variable_list predict_ef(
         const at::Tensor& binum_tensor,
@@ -61,18 +66,16 @@ public:
         const at::Tensor& bfirstneigh_tensor,
         const at::Tensor& brcs_tensor,
         const at::Tensor& btypes_tensor,
-        const at::Tensor& bnghost_tensor,
-        const at::Tensor& maxvol_matrix_inv);
+        const at::Tensor& bnghost_tensor);
     
-    torch::autograd::variable_list predict_gamma_gloal(
+    torch::autograd::variable_list predict_gamma_global(
         const at::Tensor& binum_tensor,
         const at::Tensor& bilist_tensor,
         const at::Tensor& bnumneigh_tensor,
         const at::Tensor& bfirstneigh_tensor,
         const at::Tensor& brcs_tensor,
         const at::Tensor& btypes_tensor,
-        const at::Tensor& bnghost_tensor,
-        const at::Tensor& maxvol_matrix_inv);
+        const at::Tensor& bnghost_tensor);
 
     at::Tensor load_matrix_matrix_inv(std::string maxvaol_matrix_inv_path);
 
@@ -107,6 +110,10 @@ public:
         int nghost,
         int eflag_global,
         int vflag_global);
+
+    void calculate_local_gamma_for_clmp(double& local_gamma);
+
+    void calculate_global_gamma_for_clmp(double& global_gamma);
     
     // 1.
     torch::jit::script::Module model;
@@ -141,6 +148,9 @@ public:
     at::Tensor brcs_tensor;
     at::Tensor btypes_tensor;
     at::Tensor bnghost_tensor;
+
+    // 4.
+    at::Tensor maxvol_matrix_inv;
 };  // class : AI2PotCalculator
 
 #endif
