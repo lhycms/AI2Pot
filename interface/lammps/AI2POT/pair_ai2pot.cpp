@@ -18,10 +18,6 @@
     License along with AI2Pot. If not, see <https://www.gnu.org/licenses/>.
 */
 
-#include <torch/torch.h>
-#include <ATen/ATen.h>
-#include <torch/script.h>
-#include <torch/autograd.h>
 #include <mpi.h>
 #include <chrono>
 
@@ -195,7 +191,7 @@ void PairAI2Pot::settings(int argc, char **argv) {
             message += "  torch dtype     : float32\n";
             utils::logmesg(lmp, message);
         }
-    } catch (const c10::Error &e) {
+    } catch (const std::exception &e) {
         utils::logmesg(
             lmp,
             std::string("AI2Pot: failed to load TorchScript model from %s\n")

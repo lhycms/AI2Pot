@@ -92,44 +92,14 @@ EXTRA_LIB = $(PKG_LIB) $(MPI_LIB) $(FFT_LIB) $(JPG_LIB) $(CURL_LIB) $(PKG_SYSLIB
 EXTRA_CPP_DEPENDS = $(PKG_CPP_DEPENDS)
 EXTRA_LINK_DEPENDS = $(PKG_LINK_DEPENDS)
 
-### Modify by AI2Pot
-CCFLAGS =	-g -O3 -std=c++17 -D_GLIBCXX_USE_CXX11_ABI=0
-CCFLAGS += -I$(TORCH_ROOT)/include
-CCFLAGS += -I$(TORCH_ROOT)/include/torch/csrc/api/include
-CCFLAGS += $(shell python3-config --embed --includes)
-### Modify by AI2Pot
-
-### Modify by AI2Pot
-TORCH_LIBDIR = $(TORCH_ROOT)/lib
-TORCH_HAS_CUDA := $(shell test -f $(TORCH_LIBDIR)/libtorch_cuda.so && echo 1 || echo 0)
-
-LIB =
-LIB += -L$(TORCH_ROOT)/lib
-LIB += -Wl,-rpath,$(TORCH_ROOT)/lib
-LIB += -Wl,--no-as-needed
-LIB += -ltorch
-LIB += -ltorch_cpu
-LIB += -lc10
-
-ifeq ($(TORCH_HAS_CUDA),1)
-LIB += -ltorch_cuda
-LIB += -lc10_cuda
-endif
-
-LIB += -L$(AI2POT_ROOT)/_lib
-LIB += -Wl,-rpath,$(AI2POT_ROOT)/_lib
-LIB += -lclmp_calculator
-
-LIB += $(shell python3-config --embed --ldflags)
-LIB += -Wl,-rpath,$(CONDA_PREFIX)/lib
-### Modify by AI2Pot
-
 # Path to src files
 
 vpath %.cpp ..
 vpath %.h ..
 
 # Link target
+
+include ../MAKE/ai2pot.mk
 
 $(EXE): main.o $(LMPLIB) $(EXTRA_LINK_DEPENDS)
 	$(LINK) $(LINKFLAGS) main.o $(EXTRA_PATH) $(LMPLINK) $(EXTRA_LIB) $(LIB) -o $@

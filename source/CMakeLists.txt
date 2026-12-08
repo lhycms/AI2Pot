@@ -22,7 +22,11 @@ if (APPLE)
     set(CMAKE_INSTALL_RPATH "@loader_path")
 else()
     set(CMAKE_BUILD_RPATH "$ORIGIN")    # For developers
-    set(CMAKE_INSTALL_RPATH "$ORIGIN")  # For users
+    set(CMAKE_INSTALL_RPATH
+        "$ORIGIN"
+        "$ORIGIN/../../torch/lib"
+        "$ORIGIN/../../../.."
+    )
 endif()
 
 # Debug
