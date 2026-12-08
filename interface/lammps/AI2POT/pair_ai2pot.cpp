@@ -94,30 +94,27 @@ static int element_to_atomic_number(const std::string& symbol)
 }
 
 
-PairAI2Pot::PairAI2Pot(LAMMPS* lmp) : Pair(lmp)
+void PairAI2Pot::construct_lmp2model_index()
 {
-    writedata = 0;
-}
+    this->lmp2model_index.resize(atom->ntypes+1, -1);
 
+    for (int lmp_index=1; lmp_index<atom->ntypes+1; lmp_index++) {
+        int atomic_number = this->lmp_type_map[lmp_index];
+        int lmp2model_val = -1;
 
-PairAI2Pot::~PairAI2Pot()
-{
-    if (allocated) {
-        memory->destroy(setflag);
-        memory->destroy(cutsq);
+        for (int model_index=0; model_index<static_cast<int>(this->model_type_map.size()); model_index++) {
+            if (this->model_type_map[model_index] == atomic_number) {
+                lmp2model_val = model_index;
+                break;
+            }
+        }
+
+        if (lmp2model_val == -1) {
+            error->all(FLERR, "LAMMPS atom type is not included in AI2Pot model type_map");
+        }
+
+        this->lmp2model_index[lmp_index] = lmp2model_val;
     }
-}
-
-
-void PairAI2Pot::allocate()
-{
-    allocated = 1;
-    
-    memory->create(setflag, atom->ntypes+1, atom->ntypes+1, "pair:setflag");
-    for (int ii=1; ii<atom->ntypes+1; ii++)
-        for (int jj=1; jj<atom->ntypes+1; jj++)
-            setflag[ii][jj] = 0;
-    memory->create(cutsq, atom->ntypes+1, atom->ntypes+1, "pair:cutsq");
 }
 
 
@@ -149,108 +146,32 @@ int PairAI2Pot::get_node_rank()
 }
 
 
-std::vector<int> PairAI2Pot::get_lmp2model_type_map(
-    const std::vector<int>& model_type_map,
-    const std::vector<int>& lmp_type_map)
+PairAI2Pot::PairAI2Pot(LAMMPS* lmp) : Pair(lmp)
 {
-    std::vector<int> lmp2model_type_map(atom->ntypes+1, -1);
-
-    for (int lmp_index=1; lmp_index<atom->ntypes+1; lmp_index++) {
-        int atomic_number = lmp_type_map[lmp_index];
-        int lmp2model_val = -1;
-
-        for (int model_index=0; model_index<static_cast<int>(model_type_map.size()); model_index++) {
-            if (model_type_map[model_index] == atomic_number) {
-                lmp2model_val = model_index;
-                break;
-            }
-        }
-
-        if (lmp2model_val == -1) {
-            error->all(FLERR, "LAMMPS atom type is not included in AI2Pot model type_map");
-        }
-
-        lmp2model_type_map[lmp_index] = lmp2model_val;
-    }
-
-    return lmp2model_type_map;
+    writedata = 0;
 }
 
 
-void PairAI2Pot::construct_mlff_input()
+PairAI2Pot::~PairAI2Pot()
 {
-    int nlocal = atom->nlocal;
-    int nghost = atom->nghost;
-    int nall = atom->nlocal + atom->nghost;
-    // int* list->ilist
-    // int* list->numneigh
-    // int** list->firstneigh
-    // int* atom->type
-    // double** x = atom->x
-
-    // 1. Malloc tensor
-    if (!tensors_ready || (nlocal != cached_nlocal) || (nall != cached_nall)) {
-        // 1.1. CPU tensors
-        binum_tensor_cpu = torch::empty({1}, cpu_int_options);
-        bilist_tensor_cpu = torch::empty({1, nlocal}, cpu_int_options);
-        bnumneigh_tensor_cpu = torch::empty({1, nlocal}, cpu_int_options);
-        bfirstneigh_tensor_cpu = torch::empty({1, nlocal, umax_num_neigh_atoms}, cpu_int_options);
-        brcs_tensor_cpu = torch::empty({1, nlocal, umax_num_neigh_atoms, 3}, cpu_float_options);
-        btypes_tensor_cpu = torch::empty({1, nall}, cpu_int_options);
-        bnghost_tensor_cpu = torch::empty({1}, cpu_int_options);
-
-        // 1.2. GPU tensor
-        binum_tensor = torch::empty({1}, int_options);
-        bilist_tensor = torch::empty({1, nlocal}, int_options);
-        bnumneigh_tensor = torch::empty({1, nlocal}, int_options);
-        bfirstneigh_tensor = torch::empty({1, nlocal, umax_num_neigh_atoms}, int_options);
-        brcs_tensor = torch::empty({1, nlocal, umax_num_neigh_atoms, 3}, float_options);
-        btypes_tensor = torch::empty({1, nall}, int_options);
-        bnghost_tensor = torch::empty({1}, int_options);
-
-        // 1.3. Cached variable
-        tensors_ready = true;
-        cached_nlocal = nlocal;
-        cached_nall = nall;
+    if (allocated) {
+        memory->destroy(setflag);
+        memory->destroy(cutsq);
     }
+    
+    delete this->ai2pot_clmp_calculator_ptr;
+}
 
-    // 2. Assign tensor on CPU
-    int *inum_ptr = binum_tensor_cpu.data_ptr<int>();
-    int *ilist = bilist_tensor_cpu.data_ptr<int>();
-    int *numneigh = bnumneigh_tensor_cpu.data_ptr<int>();
-    int *firstneigh = bfirstneigh_tensor_cpu.data_ptr<int>();
-    float *rcs = brcs_tensor_cpu.data_ptr<float>();
-    int *types = btypes_tensor_cpu.data_ptr<int>();
-    int *nghost_ptr = bnghost_tensor_cpu.data_ptr<int>();
 
-    inum_ptr[0] = nlocal;
-    nghost_ptr[0] = nghost;
-    for (int ii=0; ii<list->inum; ii++) {
-        int center_idx = list->ilist[ii];
-        ilist[ii] = list->ilist[ii];
-        numneigh[center_idx] = list->numneigh[center_idx];
-
-        for (int jj=0; jj<list->numneigh[center_idx]; jj++) {
-            int neigh_idx = list->firstneigh[center_idx][jj] & NEIGHMASK;
-            firstneigh[center_idx*umax_num_neigh_atoms + jj] = neigh_idx;
-
-            rcs[center_idx*umax_num_neigh_atoms*3 + jj*3 + 0] = atom->x[neigh_idx][0] - atom->x[center_idx][0];
-            rcs[center_idx*umax_num_neigh_atoms*3 + jj*3 + 1] = atom->x[neigh_idx][1] - atom->x[center_idx][1];
-            rcs[center_idx*umax_num_neigh_atoms*3 + jj*3 + 2] = atom->x[neigh_idx][2] - atom->x[center_idx][2];
-        }
-    }
-
-    for (int ii=0; ii<nall; ii++)
-        types[ii] = lmp2model_type_map[atom->type[ii]];
-
-    // 3. Copy to target device (CPU or GPU)
-    binum_tensor.copy_(binum_tensor_cpu);
-    bilist_tensor.copy_(bilist_tensor_cpu);
-    bnumneigh_tensor.copy_(bnumneigh_tensor_cpu);
-    bfirstneigh_tensor.copy_(bfirstneigh_tensor_cpu);
-    brcs_tensor.copy_(brcs_tensor_cpu);
-    btypes_tensor.copy_(btypes_tensor_cpu);
-    bnghost_tensor.copy_(bnghost_tensor_cpu);
+void PairAI2Pot::allocate()
+{
+    allocated = 1;
+    
+    memory->create(setflag, atom->ntypes+1, atom->ntypes+1, "pair:setflag");
+    for (int ii=1; ii<atom->ntypes+1; ii++)
+        for (int jj=1; jj<atom->ntypes+1; jj++)
+            setflag[ii][jj] = 0;
+    memory->create(cutsq, atom->ntypes+1, atom->ntypes+1, "pair:cutsq");
 }
 
 
@@ -260,31 +181,17 @@ void PairAI2Pot::settings(int argc, char **argv) {
 
     std::string pt_path = argv[0];
     try {
-        // 1. Model && device
-        torch::jit::getExecutorMode() = false;
-        if (torch::cuda::is_available()) {
-            device = torch::Device(torch::kCUDA, get_node_rank());
-            cudaSetDevice(device.index());
-        }
-        
-        model = torch::jit::load(pt_path);
-        model.to(device);
-        // LibTorch bug : model.to(torch_float_dtype);
-        model.eval();
-
-        std::string potential_type = "AI2Pot-NEP";
-        if (model.hasattr("mtp_level") && (model.hasattr("num_neurons")))
-            potential_type = "AI2Pot-NNMTP";
-        else if (model.hasattr("mtp_level"))
-            potential_type = "AI2Pot-MTP";
+        this->ai2pot_clmp_calculator_ptr = new AI2PotClmpCalculator(
+            pt_path,
+            this->get_node_rank());
 
         // 2. Log
         if (comm->me == 0) {
             std::string message;
             message += "AI2Pot: TorchScript model loaded successfully\n";
             message += "  model file      : " + pt_path + "\n";
-            message += "  potential type  : " + potential_type + "\n";
-            message += "  device          : " + device.str() + "\n";
+            message += "  potential type  : " + this->ai2pot_clmp_calculator_ptr->get_potential_type() + "\n";
+            message += "  device          : " + this->ai2pot_clmp_calculator_ptr->get_device_str() + "\n";
             message += "  torch dtype     : float32\n";
             utils::logmesg(lmp, message);
         }
@@ -309,10 +216,7 @@ void PairAI2Pot::coeff(int argc, char **argv) {
     utils::bounds(FLERR, argv[1], 1, atom->ntypes, jlo, jhi, error);
 
     // 1. cutoff
-    if (model.hasattr("mtp_level"))
-        cutoff = model.attr("rmax").toDouble();
-    else
-        cutoff = model.attr("rmax_radial").toDouble();
+    cutoff = this->ai2pot_clmp_calculator_ptr->get_cutoff();
 
     // 2. setflag
     int count = 0;
@@ -326,30 +230,26 @@ void PairAI2Pot::coeff(int argc, char **argv) {
     if (count == 0)
         error->all(FLERR, "Incorrect args for pair coefficients");
 
-    // 3. lmp2model_type_map
-    torch::Tensor model_type_map_tensor = model.attr("type_map_tensor").toTensor().to(torch::kCPU).to(torch::kInt32);
-    model_type_map.clear();
-    for (int i=0; i<model_type_map_tensor.numel(); i++)
-        model_type_map.push_back(model_type_map_tensor[i].item<int>());
+    // 3. lmp2model_index
+    const int* model_type_map_ptr = this->ai2pot_clmp_calculator_ptr->get_type_map();
+    int ntypes_in_model = this->ai2pot_clmp_calculator_ptr->get_ntypes_in_model();
+    this->model_type_map.clear();
+    for (int i=0; i<ntypes_in_model; i++)
+        this->model_type_map.push_back(model_type_map_ptr[i]);
     
-    lmp_type_map.clear();
-    lmp_type_map.resize(atom->ntypes+1, -1);
+    this->lmp_type_map.clear();
+    this->lmp_type_map.resize(atom->ntypes+1, -1);
     for (int lmp_index=1; lmp_index<atom->ntypes+1; lmp_index++) {
         int atomic_numer = element_to_atomic_number(std::string(argv[lmp_index + 1]));
-        lmp_type_map[lmp_index] = atomic_numer;
+        this->lmp_type_map[lmp_index] = atomic_numer;
     }
 
-    lmp2model_type_map = get_lmp2model_type_map(model_type_map, lmp_type_map);
-
+    this->construct_lmp2model_index();
 
     // 4. Other attributions of model
-    umax_num_neigh_atoms = model.attr("umax_num_neigh_atoms").toInt();
+    umax_num_neigh_atoms = this->ai2pot_clmp_calculator_ptr->get_umax_num_neigh_atoms();
 
-    // 5. TensorOptions
-    int_options = c10::TensorOptions().dtype(torch::kInt32).device(device);
-    float_options = c10::TensorOptions().dtype(torch_float_dtype).device(device);
-
-    // 6. Log
+    // 5. Log
     if (comm->me == 0) {
         std::string message;
         message += "AI2Pot: pair_coeff initialized\n";
@@ -370,7 +270,7 @@ void PairAI2Pot::coeff(int argc, char **argv) {
 
         message += "  lmp2model_map   : ";
         for (int i=1; i<atom->ntypes+1; i++) {
-            message += std::to_string(lmp2model_type_map[i]) + " ";
+            message += std::to_string(lmp2model_index[i]) + " ";
         }
         message += "\n";
 
@@ -396,49 +296,38 @@ void PairAI2Pot::compute(int eflag, int vflag) {
         error->all(FLERR, "AI2Pot: per-atom energy is not supported yet");
     if (vflag_atom)
         error->all(FLERR, "AI2Pot: per-atom virial is not supported yet");
-    bool fit_virial = model.attr("fit_virial").toBool();
+    bool fit_virial = this->ai2pot_clmp_calculator_ptr->fit_virial();
     if (vflag_global && !fit_virial)
         error->all(FLERR, "AI2Pot: LAMMPS requests virial, but this model does not output virial");
 
     // 1. Construct mlff_input
 //auto start_cpu = std::chrono::high_resolution_clock::now(); // Time
-    construct_mlff_input();
+    this->ai2pot_clmp_calculator_ptr->construct_mlff_input(
+        atom->nlocal,
+        list->ilist,
+        list->numneigh,
+        list->firstneigh,
+        atom->x,
+        atom->type,
+        atom->nghost,
+        this->lmp2model_index.data(),
+        NEIGHMASK);
 //auto end_cpu = std::chrono::high_resolution_clock::now();   // Time
     double **f = atom->f;
     int nlocal = atom->nlocal;
     int nall = atom->nlocal + atom->nghost;
     
 
-    // 2. Forward
-    torch::NoGradGuard no_grad;
-    c10::intrusive_ptr<c10::ivalue::Tuple> output;
-
+    // 2. Forward && Assign lmp variable
 //auto start_gpu = std::chrono::high_resolution_clock::now(); // Time
-    if (vflag_global) {
-        output = model.get_method("predict_efv")(
-            {
-                binum_tensor,
-                bilist_tensor,
-                bnumneigh_tensor,
-                bfirstneigh_tensor,
-                brcs_tensor,
-                btypes_tensor,
-                bnghost_tensor
-            }
-        ).toTuple();
-    } else {
-        output = model.get_method("predict_ef")(
-            {
-                binum_tensor,
-                bilist_tensor,
-                bnumneigh_tensor,
-                bfirstneigh_tensor,
-                brcs_tensor,
-                btypes_tensor,
-                bnghost_tensor
-            }
-        ).toTuple();
-    }
+    this->ai2pot_clmp_calculator_ptr->find_for_clmp(
+        eng_vdwl,
+        f,
+        virial,
+        atom->nlocal,
+        atom->nghost,
+        eflag_global,
+        vflag_global);
 //auto end_gpu = std::chrono::high_resolution_clock::now(); // Time
 // Time
 //float cpu_time = std::chrono::duration<double, std::milli>(end_cpu - start_cpu).count();
@@ -449,32 +338,4 @@ void PairAI2Pot::compute(int eflag, int vflag) {
     //std::cout << "  GPU forward: " << gpu_time << "\n";
 //}
 // Time
-    
-    // 3. Assign lmp variable
-    at::Tensor betot_tensor = output->elements()[0].toTensor().to(c10::kCPU, torch_float_dtype);
-    at::Tensor bforce_tensor = output->elements()[1].toTensor().to(c10::kCPU, torch_float_dtype);
-    at::Tensor bvirial_tensor;
-    if (vflag_global)
-        bvirial_tensor = output->elements()[2].toTensor().to(c10::kCPU, torch_float_dtype);
-    
-    // 3.1. force
-    float* bforce_ptr = bforce_tensor.data_ptr<float>();
-    for (int ii=0; ii<nall; ii++)
-        for (int aa=0; aa<3; aa++)
-            f[ii][aa] += (double)bforce_ptr[ii*3 + aa];
-    
-    // 3.2. Energy
-    if (eflag_global)
-        eng_vdwl += (double)betot_tensor[0].item<float>();
-    
-    // 3.3. Virial
-    if (vflag_global) {
-        float *bvirial_ptr = bvirial_tensor.data_ptr<float>();
-        virial[0] += (double)bvirial_ptr[0];
-        virial[1] += (double)bvirial_ptr[4];
-        virial[2] += (double)bvirial_ptr[8];
-        virial[3] += (double)bvirial_ptr[1];
-        virial[4] += (double)bvirial_ptr[2];
-        virial[5] += (double)bvirial_ptr[5];
-    }
 }

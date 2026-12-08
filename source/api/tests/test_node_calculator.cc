@@ -352,7 +352,7 @@ TEST_F(AI2PotNodeCalculatorTest, get_type_map)
     AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
     const int* type_map = node_calculator.get_type_map();
 
-    printf("\t1. type_map:");
+    printf("\t1. type_map: ");
     for (int ii=0; ii<3; ii++)
         printf("%d, ", type_map[ii]);
     printf("\n");

@@ -194,9 +194,12 @@ protected:
         free(types);
         free(lmp2model_index);
 
-        for (int ii=0; ii<inum; ii++)
+        for (int ii=0; ii<inum; ii++) {
             free(firstneigh_2d[ii]);
+            free(x[ii]);
+        }
         free(firstneigh_2d);
+        free(x);
     }
 };  // class : AI2PotClmpCalculatorTest
 
@@ -223,8 +226,22 @@ TEST_F(AI2PotClmpCalculatorTest, constructor)
         nghost,
         eflag_global,
         vflag_global);
+    const int* model_type_map = ai2pot_clmp_calculator.get_type_map();
     
-    printf("\t1. eng_vdwl = %.3f\n", eng_vdwl);
+    printf("\t1.1. eng_vdwl = %.3f\n", eng_vdwl);
+    printf("\t1.2. f = \n");
+    for (int ii=0; ii<inum; ii++) {
+        printf("\t\t[%.4f, %.4f, %.4f]\n", f[ii][0], f[ii][1], f[ii][2]);
+    }
+    printf("\t1.3. virial = [%.4f, %4f, %.4f, %.4f, %.4f, %.4f]\n",
+        virial[0], virial[1], virial[2], virial[3], virial[4], virial[5]);
+    std::cout << "\t1.4. device = " << ai2pot_clmp_calculator.get_device_str() << "\n";
+    std::cout << "\t1.5. potential type = " << ai2pot_clmp_calculator.get_potential_type() << "\n";
+    printf("\t1.6. model_type_map = [%d, %d, %d]\n", model_type_map[0], model_type_map[1], model_type_map[2]);
+    std::cout << "\t1.7. fit_virial = " << ai2pot_clmp_calculator.fit_virial() << std::endl;
+    printf("\t1.8. ntypes_in_model = %d\n", ai2pot_clmp_calculator.get_ntypes_in_model());
+    printf("\t1.9. umax_num_neigh_atoms = %d\n", ai2pot_clmp_calculator.get_umax_num_neigh_atoms());
+    printf("\t1.10 cutoff of model = %.3f\n", ai2pot_clmp_calculator.get_cutoff());
 }
 
 

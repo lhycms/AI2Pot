@@ -111,6 +111,7 @@ public:
     // 1.
     torch::jit::script::Module model;
     std::string potential_type;
+    at::Tensor type_map_tensor;
 
     // 2.
     torch::Device device = torch::kCPU;

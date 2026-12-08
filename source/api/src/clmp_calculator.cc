@@ -80,3 +80,42 @@ void AI2PotClmpCalculator::find_for_clmp(
         eflag_global,
         vflag_global);
 }
+
+
+const std::string AI2PotClmpCalculator::get_potential_type() {
+    return this->ai2pot_node_calculator_ptr->get_potential_type();
+}
+
+
+const std::string AI2PotClmpCalculator::get_device_str() {
+    return this->ai2pot_node_calculator_ptr->device.str();
+}
+
+const int *AI2PotClmpCalculator::get_type_map() {
+    const int *type_map = this->ai2pot_node_calculator_ptr->get_type_map();
+
+    return type_map;
+}
+
+const int AI2PotClmpCalculator::get_ntypes_in_model() {
+    return this->ai2pot_node_calculator_ptr->model.attr("type_map_tensor").toTensor().size(0);
+}
+
+
+const bool AI2PotClmpCalculator::fit_virial() {
+    return this->ai2pot_node_calculator_ptr->fit_virial();
+}
+
+
+const int AI2PotClmpCalculator::get_umax_num_neigh_atoms() {
+    return this->ai2pot_node_calculator_ptr->get_umax_num_neigh_atoms();
+}
+
+
+const double AI2PotClmpCalculator::get_cutoff() {
+    double cutoff;
+    if (this->ai2pot_node_calculator_ptr->model.hasattr("mtp_level"))
+        return (double)this->ai2pot_node_calculator_ptr->model.attr("rmax").toDouble();
+    else
+        return (double)this->ai2pot_node_calculator_ptr->model.attr("rmax_radial").toDouble();
+}

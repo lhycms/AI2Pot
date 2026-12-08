@@ -28,6 +28,8 @@ class AI2PotNodeCalculator;
 
 class AI2PotClmpCalculator {
 public:
+    AI2PotClmpCalculator() = default;
+
     AI2PotClmpCalculator(
         std::string pt_path,
         int node_rank);
@@ -53,6 +55,20 @@ public:
         int nghost,
         int eflag_global,
         int vflag_global);
+
+    const std::string get_potential_type();
+
+    const std::string get_device_str();
+
+    const int* get_type_map();
+
+    const int get_ntypes_in_model();
+
+    const bool fit_virial();
+
+    const int get_umax_num_neigh_atoms();
+
+    const double get_cutoff();
 
     AI2PotNodeCalculator* ai2pot_node_calculator_ptr;
 };   // class : Ai2PotClmpCalculator

@@ -53,7 +53,7 @@ AI2PotNodeCalculator::AI2PotNodeCalculator(
     else if (model.hasattr("rmax_radial"))
         this->potential_type = "AI2POT-NEP";
     else
-        this->potential_type = "AI2Pot-custom";
+        this->potential_type = "AI2Pot-custom";    
 }
 
 
@@ -198,10 +198,12 @@ const double AI2PotNodeCalculator::get_cutoff() {
 
 
 const int* AI2PotNodeCalculator::get_type_map() {
-    int *type_map = this->model.attr("type_map_tensor")
-                        .toTensor()
-                        .to(this->cpu_int_options)
-                        .data_ptr<int>();
+    this->type_map_tensor = this->model.attr("type_map_tensor")
+                                .toTensor()
+                                .to(this->cpu_int_options)
+                                .contiguous();
+    int *type_map = this->type_map_tensor.data_ptr<int>();
+
     return type_map;
 }
 

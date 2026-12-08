@@ -202,6 +202,11 @@ if (TORCH_OP)
                 #
                 nep_torch_launcher
                 nep_loss_torch_launcher
+
+                #
+                node_calculator
+                clmp_calculator
+                #
             LIBRARY DESTINATION ai2pot/_lib
         )
     else()
@@ -242,6 +247,10 @@ if (TORCH_OP)
                 nep_bind_cpu
                 #
 
+                #
+                node_calculator
+                clmp_calculator
+                #
             LIBRARY DESTINATION ai2pot/_lib
         )
     endif()
