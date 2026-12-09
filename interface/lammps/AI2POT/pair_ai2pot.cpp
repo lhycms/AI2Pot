@@ -25,6 +25,7 @@
 #include <stdio.h>
 #include <cmath>
 #include <string.h>
+#include <cstring>
 
 #include "atom.h"
 #include "comm.h"
@@ -116,7 +117,7 @@ void PairAI2Pot::construct_lmp2model_index()
 
 int PairAI2Pot::get_node_rank()
 {
-    MPI_Comm comm = MPI_COMM_WORLD;
+    MPI_Comm comm = world;
     MPI_Status comm_status;
     int comm_size;
     int comm_rank;
@@ -172,14 +173,27 @@ void PairAI2Pot::allocate()
 
 
 void PairAI2Pot::settings(int argc, char **argv) {
-    if (argc != 1)
+    if ((argc != 1) && (argc != 4))
         error->all(FLERR, "Illegal pair_style command");
 
     std::string pt_path = argv[0];
     try {
-        this->ai2pot_clmp_calculator_ptr = new AI2PotClmpCalculator(
-            pt_path,
-            this->get_node_rank());
+        if (argc == 1) {
+            this->ai2pot_clmp_calculator_ptr = new AI2PotClmpCalculator(
+                pt_path,
+                this->get_node_rank());
+        } else if (argc == 4) { // Active learning
+            std::string maxvol_matrix_inv_path = argv[1];
+            this->al_flag = true;
+            this->al_mode = argv[2];
+            this->gamma_stop_threshold = std::stod(argv[3]);
+            this->ai2pot_clmp_calculator_ptr = new AI2PotClmpCalculator(
+                pt_path,
+                this->get_node_rank(),
+                maxvol_matrix_inv_path);
+        } else {
+            error->all(FLERR, "Please check the parameters for pair_style");
+        }
 
         // 2. Log
         if (comm->me == 0) {
@@ -296,7 +310,7 @@ void PairAI2Pot::compute(int eflag, int vflag) {
     if (vflag_global && !fit_virial)
         error->all(FLERR, "AI2Pot: LAMMPS requests virial, but this model does not output virial");
 
-    // 1. Construct mlff_input
+    // Step 1. Construct mlff_input
 //auto start_cpu = std::chrono::high_resolution_clock::now(); // Time
     this->ai2pot_clmp_calculator_ptr->construct_mlff_input(
         atom->nlocal,
@@ -314,7 +328,7 @@ void PairAI2Pot::compute(int eflag, int vflag) {
     int nall = atom->nlocal + atom->nghost;
     
 
-    // 2. Forward && Assign lmp variable
+    // Step 2. Forward && Assign lmp variable
 //auto start_gpu = std::chrono::high_resolution_clock::now(); // Time
     this->ai2pot_clmp_calculator_ptr->find_for_clmp(
         eng_vdwl,
@@ -334,4 +348,28 @@ void PairAI2Pot::compute(int eflag, int vflag) {
     //std::cout << "  GPU forward: " << gpu_time << "\n";
 //}
 // Time
+
+    // Step 2.1. Active learning
+    if (this->al_flag) {
+        double rank_gamma = 0.0;
+
+        if (this->al_mode == "local") {
+            this->ai2pot_clmp_calculator_ptr->find_local_gamma_for_clmp(rank_gamma);
+        } else if (this->al_mode == "global") {
+            this->ai2pot_clmp_calculator_ptr->find_global_gamma_for_clmp(rank_gamma);
+        } else {
+            error->all(FLERR, "Invalid al_mode: expected 'local' or 'global'.");
+        }
+
+        double global_gamma = 0.0;
+        MPI_Allreduce(
+            &rank_gamma,
+            &global_gamma,
+            1,
+            MPI_DOUBLE,
+            MPI_MAX,
+            world);
+        if (global_gamma >= this->gamma_stop_threshold)
+            error->all(FLERR, "AI2Pot: extrapolation grade exceeds stop threshold.");
+    }
 }
