@@ -13,3 +13,5 @@ ai2pot.egg-info
 **/*.traj
 **/*.log
 **/log.lammps
+**/.agents
+**/CLAUDE.md

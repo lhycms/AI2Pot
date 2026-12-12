@@ -46,3 +46,26 @@ $$L_f = \frac{w_f}{3N_k} \sum_{i=1}^{N_k}(f^{mtp}_{i,\alpha}(cfg_k; \theta) - f^
 $$L_W = \frac{w_W}{9N} \sum_{\alpha, \beta}{(W^{mtp}_{\alpha, \beta}(cfg_k; \theta) - W^{qm}_{\alpha, \beta}(cfg_k))^2}$$
 
 </font>
+
+
+# 3. D-optimality-based active learning
+## 3.1. Dataset
+<font color="steelblue" size="5">
+
+1. `train.xyz`: 
+2. `test.xyz`: 
+3. `active_set.xyz`: 
+    - 第一个 iter （iter0）时，是从 `train.xyz` 中构建的
+    - 用于构建 `maxvol_matrix` 的数据集
+    - 对于local mode，不包含重复的结构
+4. `explore.xyz`: MTP-MD 驱动的采样
+5. `explore_save.xyz`: $\gamma$ 较大的结构
+6. 
+
+</font>
+
+## 3.2. 
+1. `train.xyz` + `last.ckpt` -> `active_set.xyz` + `maxvol_matrix_inv.pt`
+2. MTP-MD -> `explore.xyz`
+3. `explore.xyz` -> `explore_save.xyz`
+4. 
