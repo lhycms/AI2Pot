@@ -25,7 +25,9 @@ from ai2pot.fromcc import (nepToEFLossOp,
                            nepToLossOp,
                            nepToEFOp,
                            nepToEFVOp,
-                           nepToDescriptorsOp)
+                           nepToDescriptorsOp,
+                           nepToEFVOpRt,
+                           nepToEFOpRt)
 
 
 class Nep(nn.Module):
@@ -422,7 +424,135 @@ class Nep(nn.Module):
         bforce_tensor = bforce_tensor / conv_force
         
         return betot_tensor, bforce_tensor
-    
+
+
+    @torch.jit.ignore
+    def predict_efv_rt(self,
+                       binum_tensor: torch.Tensor,
+                       bilist_tensor: torch.Tensor,
+                       bnumneigh_tensor: torch.Tensor,
+                       bfirstneigh_tensor: torch.Tensor,
+                       brcs_tensor: torch.Tensor,
+                       btypes_tensor: torch.Tensor,
+                       bnghost_tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if (nepToEFVOpRt is None):
+            raise RuntimeError(
+                "predict_efv_rt() requires the CUDA build of the nep_rt extension."
+            )
+        #
+        conv_energy: float = float( self.conv_energy_tensor.item() )
+        conv_length: float = float( self.conv_length_tensor.item() )
+        conv_force: float = conv_energy / conv_length
+        conv_virial: float = conv_energy
+
+        brcs_norm: torch.Tensor = brcs_tensor * conv_length
+
+        rmax_radial_norm: float = self.rmax_radial * conv_length
+        rmax_angular_norm: float = self.rmax_angular * conv_length
+        zbl_rmax_norm: float = self.zbl_rmax * conv_length
+        zbl_typewise_factor_norm: float = self.zbl_typewise_factor * conv_length
+
+        type_bias_norm: torch.Tensor = self.type_bias_tensor * conv_energy
+        zbl_cks_norm: torch.Tensor = self.zbl_cks_tensor * conv_length * conv_energy
+        zbl_dks_norm: torch.Tensor = self.zbl_dks_tensor / conv_length
+
+        #
+        betot_tensor, bforce_tensor, bvirial_tensor = nepToEFVOpRt(
+            self.chebyshev_size,
+            self.n_radial_basis,
+            self.n_angular_basis,
+            self.l_max,
+            self.coeffs_tensor,
+            self.w0_tensor,
+            self.b0_tensor,
+            self.w1_tensor,
+            type_bias_norm,
+            binum_tensor,
+            bilist_tensor,
+            bnumneigh_tensor,
+            bfirstneigh_tensor,
+            brcs_norm,
+            btypes_tensor,
+            self.type_map_tensor,
+            bnghost_tensor[0].item(),
+            rmax_radial_norm,
+            rmax_angular_norm,
+            self.q_scaler_tensor,
+            zbl_rmax_norm,
+            zbl_typewise_factor_norm,
+            zbl_cks_norm,
+            zbl_dks_norm)
+
+        #
+        betot_tensor = betot_tensor / conv_energy
+        bforce_tensor = bforce_tensor / conv_force
+        bvirial_tensor = bvirial_tensor / conv_virial
+
+        return betot_tensor, bforce_tensor, bvirial_tensor
+
+
+    @torch.jit.ignore
+    def predict_ef_rt(self,
+                      binum_tensor: torch.Tensor,
+                      bilist_tensor: torch.Tensor,
+                      bnumneigh_tensor: torch.Tensor,
+                      bfirstneigh_tensor: torch.Tensor,
+                      brcs_tensor: torch.Tensor,
+                      btypes_tensor: torch.Tensor,
+                      bnghost_tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if (nepToEFOpRt is None):
+            raise RuntimeError(
+                "predict_ef_rt() requires the CUDA build of the nep_rt extension."
+            )
+        #
+        conv_energy: float = float( self.conv_energy_tensor.item() )
+        conv_length: float = float( self.conv_length_tensor.item() )
+        conv_force: float = conv_energy / conv_length
+
+        brcs_norm: torch.Tensor = brcs_tensor * conv_length
+
+        rmax_radial_norm: float = self.rmax_radial * conv_length
+        rmax_angular_norm: float = self.rmax_angular * conv_length
+        zbl_rmax_norm: float = self.zbl_rmax * conv_length
+        zbl_typewise_factor_norm: float = self.zbl_typewise_factor * conv_length
+
+        type_bias_norm: torch.Tensor = self.type_bias_tensor * conv_energy
+        zbl_cks_norm: torch.Tensor = self.zbl_cks_tensor * conv_length * conv_energy
+        zbl_dks_norm: torch.Tensor = self.zbl_dks_tensor / conv_length
+
+        #
+        betot_tensor, bforce_tensor = nepToEFOpRt(
+            self.chebyshev_size,
+            self.n_radial_basis,
+            self.n_angular_basis,
+            self.l_max,
+            self.coeffs_tensor,
+            self.w0_tensor,
+            self.b0_tensor,
+            self.w1_tensor,
+            type_bias_norm,
+            binum_tensor,
+            bilist_tensor,
+            bnumneigh_tensor,
+            bfirstneigh_tensor,
+            brcs_norm,
+            btypes_tensor,
+            self.type_map_tensor,
+            bnghost_tensor[0].item(),
+            rmax_radial_norm,
+            rmax_angular_norm,
+            self.q_scaler_tensor,
+            zbl_rmax_norm,
+            zbl_typewise_factor_norm,
+            zbl_cks_norm,
+            zbl_dks_norm)
+
+        #
+        betot_tensor = betot_tensor / conv_energy
+        bforce_tensor = bforce_tensor / conv_force
+
+        return betot_tensor, bforce_tensor
+
 
     @torch.no_grad()
     def predict_descriptors(self,

@@ -41,6 +41,7 @@
 #include "ai2pot_rt_lmp_kernels.h"
 #include "linearMtpRt_cuda.h"
 #include "nnMtpRt_cuda.h"
+#include "nepRt_cuda.h"
 
 
 struct AI2PotRTEngine {
@@ -70,6 +71,11 @@ struct AI2PotRTEngine {
     int nmus = 0;
     int ntypes = 0;
     int num_neurons = 0;
+    int n_radial_basis = 0;
+    int n_angular_basis = 0;
+    int l_max = 0;
+    double rmax_angular = 0.0;
+    double rmax_angular_norm = 0.0;
     int umax_num_neigh_atoms = 0;
     double scaling = 0.0;
     double rmax = 0.0;
@@ -202,18 +208,22 @@ void AI2PotRTEngine::init(const std::string &pt_path, int rank)
     else
         potential_type = "AI2Pot-custom";
 
-    if (potential_type != "AI2POT-MTP" && potential_type != "AI2POT-NNMTP") {
+    if (potential_type != "AI2POT-MTP" && potential_type != "AI2POT-NNMTP"
+        && potential_type != "AI2POT-NEP") {
         throw std::runtime_error(
-            "ai2pot_rt only supports AI2POT-MTP and AI2POT-NNMTP models, got: "
-            + potential_type);
+            "ai2pot_rt only supports AI2POT-MTP, AI2POT-NNMTP and AI2POT-NEP "
+            "models, got: " + potential_type);
     }
 
     chebyshev_size = attr_int(module, "chebyshev_size");
-    alpha_moments_count = attr_int(module, "alpha_moments_count");
-    nmus = attr_int(module, "nmus");
     umax_num_neigh_atoms = attr_int(module, "umax_num_neigh_atoms");
-    rmax = attr_double(module, "rmax");
-    rmin = attr_double(module, "rmin");
+    if (potential_type == "AI2POT-NEP") {
+        rmax = attr_double(module, "rmax_radial");
+        rmin = 0.0;
+    } else {
+        rmax = attr_double(module, "rmax");
+        rmin = attr_double(module, "rmin");
+    }
     zbl_rmax = attr_double(module, "zbl_rmax");
     zbl_typewise_factor = attr_double(module, "zbl_typewise_factor");
     fit_virial = attr_bool(module, "fit_virial");
@@ -227,20 +237,35 @@ void AI2PotRTEngine::init(const std::string &pt_path, int rank)
 
     coeffs = attr_tensor(module, "coeffs_tensor", device);
     q_scaler = attr_tensor(module, "q_scaler_tensor", device);
-    alpha_index_basic = attr_tensor(module, "alpha_index_basic_tensor", device);
-    alpha_index_times = attr_tensor(module, "alpha_index_times_tensor", device);
-    alpha_moment_mapping = attr_tensor(module, "alpha_moment_mapping_tensor", device);
     type_map_tensor = attr_tensor(module, "type_map_tensor", device);
 
-    if (potential_type == "AI2POT-NNMTP") {
+    if (potential_type == "AI2POT-NEP") {
+        n_radial_basis = attr_int(module, "n_radial_basis");
+        n_angular_basis = attr_int(module, "n_angular_basis");
+        l_max = attr_int(module, "l_max");
         num_neurons = attr_int(module, "num_neurons");
+        rmax_angular = attr_double(module, "rmax_angular");
         w0 = attr_tensor(module, "w0_tensor", device);
         b0 = attr_tensor(module, "b0_tensor", device);
         w1 = attr_tensor(module, "w1_tensor", device);
         scaling = 1.0;
     } else {
-        linear_coeffs = attr_tensor(module, "linear_coeffs_tensor", device);
-        scaling = attr_double(module, "scaling");
+        alpha_moments_count = attr_int(module, "alpha_moments_count");
+        nmus = attr_int(module, "nmus");
+        alpha_index_basic = attr_tensor(module, "alpha_index_basic_tensor", device);
+        alpha_index_times = attr_tensor(module, "alpha_index_times_tensor", device);
+        alpha_moment_mapping = attr_tensor(module, "alpha_moment_mapping_tensor", device);
+
+        if (potential_type == "AI2POT-NNMTP") {
+            num_neurons = attr_int(module, "num_neurons");
+            w0 = attr_tensor(module, "w0_tensor", device);
+            b0 = attr_tensor(module, "b0_tensor", device);
+            w1 = attr_tensor(module, "w1_tensor", device);
+            scaling = 1.0;
+        } else {
+            linear_coeffs = attr_tensor(module, "linear_coeffs_tensor", device);
+            scaling = attr_double(module, "scaling");
+        }
     }
 
     if (coeffs.scalar_type() != at::kFloat)
@@ -257,6 +282,7 @@ void AI2PotRTEngine::init(const std::string &pt_path, int rank)
 
     rmax_norm = rmax * conv_length;
     rmin_norm = rmin * conv_length;
+    rmax_angular_norm = rmax_angular * conv_length;
     zbl_rmax_norm = zbl_rmax * conv_length;
     if (getenv("AI2POT_RT_NO_ZBL") != nullptr)
         zbl_rmax_norm = 0.0;
@@ -698,7 +724,61 @@ int ai2pot_rt_engine_compute_device(AI2PotRTEngine *engine,
         auto tq = std::chrono::steady_clock::now();
 
         std::vector<at::Tensor> output;
-        if (engine->potential_type == "AI2POT-NNMTP") {
+        if (engine->potential_type == "AI2POT-NEP") {
+            if (vflag_global) {
+                output = ai2pot::nep_rt::NepToEFVOpCUDA_RT(
+                    engine->chebyshev_size,
+                    engine->n_radial_basis,
+                    engine->n_angular_basis,
+                    engine->l_max,
+                    engine->coeffs,
+                    engine->w0,
+                    engine->b0,
+                    engine->w1,
+                    engine->type_bias_norm,
+                    engine->binum,
+                    engine->bilist,
+                    engine->bnumneigh,
+                    engine->bfirstneigh,
+                    engine->brcs,
+                    engine->btypes,
+                    engine->type_map_tensor,
+                    nghost,
+                    engine->rmax_norm,
+                    engine->rmax_angular_norm,
+                    engine->q_scaler,
+                    engine->zbl_rmax_norm,
+                    engine->zbl_typewise_factor_norm,
+                    engine->zbl_cks_norm,
+                    engine->zbl_dks_norm);
+            } else {
+                output = ai2pot::nep_rt::NepToEFOpCUDA_RT(
+                    engine->chebyshev_size,
+                    engine->n_radial_basis,
+                    engine->n_angular_basis,
+                    engine->l_max,
+                    engine->coeffs,
+                    engine->w0,
+                    engine->b0,
+                    engine->w1,
+                    engine->type_bias_norm,
+                    engine->binum,
+                    engine->bilist,
+                    engine->bnumneigh,
+                    engine->bfirstneigh,
+                    engine->brcs,
+                    engine->btypes,
+                    engine->type_map_tensor,
+                    nghost,
+                    engine->rmax_norm,
+                    engine->rmax_angular_norm,
+                    engine->q_scaler,
+                    engine->zbl_rmax_norm,
+                    engine->zbl_typewise_factor_norm,
+                    engine->zbl_cks_norm,
+                    engine->zbl_dks_norm);
+            }
+        } else if (engine->potential_type == "AI2POT-NNMTP") {
             if (vflag_global) {
                 output = ai2pot::nnmtp_rt::NNMtpToEFVOpCUDA_RT(
                     engine->chebyshev_size,

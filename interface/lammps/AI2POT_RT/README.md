@@ -34,10 +34,11 @@ What it does:
   per-step normalization allocation);
 - adds model forces into the Kokkos device force array.
 
-`AI2POT-MTP` and `AI2POT-NNMTP` TorchScript models are supported (NNMTP uses
-the `nnmtp_rt` operator; the pair and engine dispatch automatically on the
-model type). A CUDA device is required, and the LAMMPS pair itself does not
-include torch headers. All torch code lives in `libai2pot_rt_lammps.so`.
+`AI2POT-MTP`, `AI2POT-NNMTP` and `AI2POT-NEP` TorchScript models are supported
+(NNMTP/NEP use the `nnmtp_rt`/`nep_rt` operators; the pair and engine dispatch
+automatically on the model type). A CUDA device is required, and the LAMMPS
+pair itself does not include torch headers. All torch code lives in
+`libai2pot_rt_lammps.so`.
 
 ## Ghost forces (newton off)
 

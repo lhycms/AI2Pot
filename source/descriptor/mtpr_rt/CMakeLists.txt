@@ -46,11 +46,13 @@ if (TORCH_OP AND USE_CUDA AND CUDAToolkit_FOUND)
                                ${CMAKE_CURRENT_SOURCE_DIR}/include
                                ${CMAKE_CURRENT_SOURCE_DIR}/lammps
                                ${CMAKE_SOURCE_DIR}/descriptor/nnmtp_rt/include
+                               ${CMAKE_SOURCE_DIR}/descriptor/nep_rt/include
                                ${TORCH_INCLUDE_DIRS})
     target_link_libraries(ai2pot_rt_lammps
                           PRIVATE
                           linearMtpRtOp_cuda
                           nnMtpRtOp_cuda
+                          nepRtOp_cuda
                           linear_mtp_rt_torch_launcher
                           ${TORCH_LIBRARIES})
     target_compile_definitions(ai2pot_rt_lammps PRIVATE USE_CUDA)
