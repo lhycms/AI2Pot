@@ -23,6 +23,10 @@ def main() -> None:
     parser.add_argument("--out", default="")
     parser.add_argument("--weight-scale", type=float, default=1.0,
                         help="multiplies coeffs/w0/w1 to vary the force scale")
+    parser.add_argument("--rmax", type=float, default=5.0)
+    parser.add_argument("--rmin", type=float, default=0.0)
+    parser.add_argument("--zbl-rmax", type=float, default=0.0)
+    parser.add_argument("--zbl-typewise-factor", type=float, default=0.7)
     args = parser.parse_args()
 
     torch.manual_seed(20261212)
@@ -32,10 +36,10 @@ def main() -> None:
                   mtp_level=args.level,
                   chebyshev_size=8,
                   num_neurons=30,
-                  rmax=5.0,
-                  rmin=0.0,
-                  zbl_rmax=0.0,
-                  zbl_typewise_factor=0.7)
+                  rmax=args.rmax,
+                  rmin=args.rmin,
+                  zbl_rmax=args.zbl_rmax,
+                  zbl_typewise_factor=args.zbl_typewise_factor)
     model.to(torch.float32)
 
     scale = args.weight_scale
