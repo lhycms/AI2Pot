@@ -124,6 +124,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/descriptor/correction)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/descriptor/mtpr)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/descriptor/mtpr_rt)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/descriptor/nnmtp)
+add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/descriptor/nnmtp_rt)
 add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/descriptor/nep)
 #add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/descriptor/ace)
 

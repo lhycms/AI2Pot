@@ -174,8 +174,8 @@ void PairAI2PotRTKokkos<DeviceType>::settings(int argc, char **argv)
         error->all(FLERR, std::string("AI2Pot-RT/KK: failed to load model: ") + errbuf);
 
     std::string ptype = ai2pot_rt_engine_potential_type(engine);
-    if (ptype != "AI2POT-MTP")
-        error->all(FLERR, "AI2Pot-RT/KK supports only AI2POT-MTP models");
+    if (ptype != "AI2POT-MTP" && ptype != "AI2POT-NNMTP")
+        error->all(FLERR, "AI2Pot-RT/KK supports only AI2POT-MTP and AI2POT-NNMTP models");
 
     fit_virial = ai2pot_rt_engine_fit_virial(engine) != 0;
     umax_num_neigh_atoms = ai2pot_rt_engine_umax_num_neigh_atoms(engine);

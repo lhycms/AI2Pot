@@ -213,3 +213,15 @@ if (not IS_DARWIN) and torch.cuda.is_available() and os.path.exists(mtpr_rt_bind
 else:
     linearMtpToEFVOpRt = None
     linearMtpToEFOpRt = None
+
+
+# 6. nnmtp_rt (optional, CUDA-only)
+nnmtp_rt_lib_dir:str = os.path.join(ai2pot_lib_dir, "descriptor", "nnmtp_rt") if os.getenv("AI2POT_PATH") else ai2pot_lib_dir
+nnmtp_rt_bind_cuda_so_path: str = os.path.join(nnmtp_rt_lib_dir, "libnnmtp_rt_bind_cuda.so")
+if (not IS_DARWIN) and torch.cuda.is_available() and os.path.exists(nnmtp_rt_bind_cuda_so_path):
+    torch.ops.load_library(nnmtp_rt_bind_cuda_so_path)
+    nnMtpToEFVOpRt = torch.ops.nnmtp_rt.nnMtpToEFVOp_rt
+    nnMtpToEFOpRt = torch.ops.nnmtp_rt.nnMtpToEFOp_rt
+else:
+    nnMtpToEFVOpRt = None
+    nnMtpToEFOpRt = None

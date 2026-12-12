@@ -2,8 +2,10 @@
 
 # Install the `ai2pot_rt/kk` Kokkos pair in LAMMPS
 
-`pair_style ai2pot_rt/kk` runs MTP inference on the LAMMPS Kokkos CUDA backend.
-It requires an AI2POT-MTP model, a CUDA GPU, and a Kokkos-enabled LAMMPS.
+`pair_style ai2pot_rt/kk` runs MTP or NNMTP inference on the LAMMPS Kokkos
+CUDA backend (the engine dispatches on the model type).
+It requires an AI2POT-MTP or AI2POT-NNMTP model, a CUDA GPU, and a
+Kokkos-enabled LAMMPS.
 
 ## Install AI2Pot-lammps-kokkos
 

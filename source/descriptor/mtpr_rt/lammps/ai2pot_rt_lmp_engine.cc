@@ -40,6 +40,7 @@
 #include "ai2pot_rt_lmp_api.h"
 #include "ai2pot_rt_lmp_kernels.h"
 #include "linearMtpRt_cuda.h"
+#include "nnMtpRt_cuda.h"
 
 
 struct AI2PotRTEngine {
@@ -52,6 +53,9 @@ struct AI2PotRTEngine {
     // Model parameters (device tensors).
     at::Tensor coeffs;
     at::Tensor linear_coeffs;
+    at::Tensor w0;
+    at::Tensor b0;
+    at::Tensor w1;
     at::Tensor type_bias_norm;
     at::Tensor q_scaler;
     at::Tensor alpha_index_basic;
@@ -65,6 +69,7 @@ struct AI2PotRTEngine {
     int alpha_moments_count = 0;
     int nmus = 0;
     int ntypes = 0;
+    int num_neurons = 0;
     int umax_num_neigh_atoms = 0;
     double scaling = 0.0;
     double rmax = 0.0;
@@ -197,16 +202,16 @@ void AI2PotRTEngine::init(const std::string &pt_path, int rank)
     else
         potential_type = "AI2Pot-custom";
 
-    if (potential_type != "AI2POT-MTP") {
+    if (potential_type != "AI2POT-MTP" && potential_type != "AI2POT-NNMTP") {
         throw std::runtime_error(
-            "ai2pot_rt only supports AI2POT-MTP models, got: " + potential_type);
+            "ai2pot_rt only supports AI2POT-MTP and AI2POT-NNMTP models, got: "
+            + potential_type);
     }
 
     chebyshev_size = attr_int(module, "chebyshev_size");
     alpha_moments_count = attr_int(module, "alpha_moments_count");
     nmus = attr_int(module, "nmus");
     umax_num_neigh_atoms = attr_int(module, "umax_num_neigh_atoms");
-    scaling = attr_double(module, "scaling");
     rmax = attr_double(module, "rmax");
     rmin = attr_double(module, "rmin");
     zbl_rmax = attr_double(module, "zbl_rmax");
@@ -221,15 +226,25 @@ void AI2PotRTEngine::init(const std::string &pt_path, int rank)
         type_map_host[ii] = type_map_ptr[ii];
 
     coeffs = attr_tensor(module, "coeffs_tensor", device);
-    linear_coeffs = attr_tensor(module, "linear_coeffs_tensor", device);
     q_scaler = attr_tensor(module, "q_scaler_tensor", device);
     alpha_index_basic = attr_tensor(module, "alpha_index_basic_tensor", device);
     alpha_index_times = attr_tensor(module, "alpha_index_times_tensor", device);
     alpha_moment_mapping = attr_tensor(module, "alpha_moment_mapping_tensor", device);
     type_map_tensor = attr_tensor(module, "type_map_tensor", device);
 
+    if (potential_type == "AI2POT-NNMTP") {
+        num_neurons = attr_int(module, "num_neurons");
+        w0 = attr_tensor(module, "w0_tensor", device);
+        b0 = attr_tensor(module, "b0_tensor", device);
+        w1 = attr_tensor(module, "w1_tensor", device);
+        scaling = 1.0;
+    } else {
+        linear_coeffs = attr_tensor(module, "linear_coeffs_tensor", device);
+        scaling = attr_double(module, "scaling");
+    }
+
     if (coeffs.scalar_type() != at::kFloat)
-        throw std::runtime_error("ai2pot_rt requires a float32 MTP model");
+        throw std::runtime_error("ai2pot_rt requires a float32 model");
 
     at::Tensor type_bias = attr_tensor(module, "type_bias_tensor", device);
     at::Tensor zbl_cks = attr_tensor(module, "zbl_cks_tensor", device);
@@ -683,7 +698,67 @@ int ai2pot_rt_engine_compute_device(AI2PotRTEngine *engine,
         auto tq = std::chrono::steady_clock::now();
 
         std::vector<at::Tensor> output;
-        if (vflag_global) {
+        if (engine->potential_type == "AI2POT-NNMTP") {
+            if (vflag_global) {
+                output = ai2pot::nnmtp_rt::NNMtpToEFVOpCUDA_RT(
+                    engine->chebyshev_size,
+                    engine->coeffs,
+                    engine->w0,
+                    engine->b0,
+                    engine->w1,
+                    engine->type_bias_norm,
+                    engine->num_neurons,
+                    engine->alpha_moments_count,
+                    engine->alpha_index_basic,
+                    engine->alpha_index_times,
+                    engine->alpha_moment_mapping,
+                    engine->nmus,
+                    engine->binum,
+                    engine->bilist,
+                    engine->bnumneigh,
+                    engine->bfirstneigh,
+                    engine->brcs,
+                    engine->btypes,
+                    engine->type_map_tensor,
+                    nghost,
+                    engine->rmax_norm,
+                    engine->rmin_norm,
+                    engine->q_scaler,
+                    engine->zbl_rmax_norm,
+                    engine->zbl_typewise_factor_norm,
+                    engine->zbl_cks_norm,
+                    engine->zbl_dks_norm);
+            } else {
+                output = ai2pot::nnmtp_rt::NNMtpToEFOpCUDA_RT(
+                    engine->chebyshev_size,
+                    engine->coeffs,
+                    engine->w0,
+                    engine->b0,
+                    engine->w1,
+                    engine->type_bias_norm,
+                    engine->num_neurons,
+                    engine->alpha_moments_count,
+                    engine->alpha_index_basic,
+                    engine->alpha_index_times,
+                    engine->alpha_moment_mapping,
+                    engine->nmus,
+                    engine->binum,
+                    engine->bilist,
+                    engine->bnumneigh,
+                    engine->bfirstneigh,
+                    engine->brcs,
+                    engine->btypes,
+                    engine->type_map_tensor,
+                    nghost,
+                    engine->rmax_norm,
+                    engine->rmin_norm,
+                    engine->q_scaler,
+                    engine->zbl_rmax_norm,
+                    engine->zbl_typewise_factor_norm,
+                    engine->zbl_cks_norm,
+                    engine->zbl_dks_norm);
+            }
+        } else if (vflag_global) {
             output = ai2pot::mtpr_rt::LinearMtpToEFVOpCUDA_RT(
                 engine->chebyshev_size,
                 engine->scaling,
