@@ -201,3 +201,15 @@ else:
     nepToEFLossOp = torch.ops.nep.nepToEFLossOp
     nepToLossOp = torch.ops.nep.nepToLossOp
     nepToDescriptorsOp = torch.ops.nep.nepToDescriptorsOp
+
+
+# 5. mtpr_rt (optional, CUDA-only)
+mtpr_rt_lib_dir:str = os.path.join(ai2pot_lib_dir, "descriptor", "mtpr_rt") if os.getenv("AI2POT_PATH") else ai2pot_lib_dir
+mtpr_rt_bind_cuda_so_path: str = os.path.join(mtpr_rt_lib_dir, "libmtpr_rt_bind_cuda.so")
+if (not IS_DARWIN) and torch.cuda.is_available() and os.path.exists(mtpr_rt_bind_cuda_so_path):
+    torch.ops.load_library(mtpr_rt_bind_cuda_so_path)
+    linearMtpToEFVOpRt = torch.ops.mtpr_rt.linearMtpToEFVOp_rt
+    linearMtpToEFOpRt = torch.ops.mtpr_rt.linearMtpToEFOp_rt
+else:
+    linearMtpToEFVOpRt = None
+    linearMtpToEFOpRt = None

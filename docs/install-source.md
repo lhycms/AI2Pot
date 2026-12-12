@@ -1,4 +1,4 @@
-[Back to README](../README.md) | [Wheel install](install-wheel.md) | **Source install** | [LAMMPS interface](install-lammps.md)
+[Back to README](../README.md) | [Wheel install](install-wheel.md) | **Source install** | [LAMMPS interface](install-lammps.md) | [Kokkos pair](install-lammps-kokkos.md)
 
 # Install AI2Pot from Source
 
