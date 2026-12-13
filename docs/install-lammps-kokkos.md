@@ -19,6 +19,13 @@ $ cp AI2Pot/interface/lammps/Makefile.mpi_rt_kk lammps/src/MAKE/
 $ cp AI2Pot/interface/lammps/ai2pot_rt_kk.mk lammps/src/MAKE/
 ```
 
+> If the LAMMPS tree was used with an older AI2POT_RT build, first remove
+> stale copies of the deleted host-neighbor pair (`pair_ai2pot_rt.cpp/.h`).
+> LAMMPS compiles every `pair_*.cpp` in `src/`, and the old host-neighbor
+> variant references C API functions that no longer exist, so the build fails
+> with undefined-identifier errors. Only the `pair_ai2pot_rt_kokkos.*` files
+> belong in `src/`.
+
 2. Build LAMMPS with the Kokkos package:
 
 ```bash
