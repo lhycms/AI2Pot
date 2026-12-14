@@ -55,6 +55,7 @@ public:
     double init_one(int, int) override;
     void init_style() override;
     void compute(int eflag, int vflag) override;
+    
 
 protected:
     virtual void allocate();
@@ -68,6 +69,11 @@ private:
     int umax_num_neigh_atoms = 0;
 
     AI2PotClmpCalculator *ai2pot_clmp_calculator_ptr = nullptr;
+
+    // AL
+    bool al_flag = false;
+    std::string al_mode = "local";
+    double gamma_stop_threshold = 10.0;
 };  // class : PairAI2Pot
 
 };  // namespace : LAMMPS_NS

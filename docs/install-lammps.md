@@ -1,4 +1,4 @@
-[Back to README](../README.md) | [Wheel install](install-wheel.md) | [Source install](install-source.md) | **LAMMPS interface**
+[Back to README](../README.md) | [Wheel install](install-wheel.md) | [Source install](install-source.md) | **LAMMPS interface** | [Kokkos pair](install-lammps-kokkos.md)
 
 # Install LAMMPS with AI2Pot
 
@@ -26,3 +26,6 @@ $ make -j 16 mpi AI2POT_ROOT=$(python -c "import ai2pot, os; print(os.path.dirna
 pair_style ai2pot ./ai2pot_libtorch.pt
 pair_coeff * * Ge Sb Te
 ```
+
+For the high-throughput Kokkos/CUDA pair (`pair_style ai2pot_rt/kk`), see
+[Install and use the `ai2pot_rt/kk` Kokkos pair](install-lammps-kokkos.md).

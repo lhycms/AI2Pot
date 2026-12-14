@@ -259,16 +259,15 @@ TEST_F(AI2PotNodeCalculatorTest, predict_efv)
 
 TEST_F(AI2PotNodeCalculatorTest, load_maxvol_matrix_inv)
 {
-    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
-    at::Tensor maxvol_matrix_inv_tensor = node_calculator.load_matrix_matrix_inv(maxvol_matrix_inv_path);
-    std::cout << maxvol_matrix_inv_tensor.sizes() << std::endl;
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank, maxvol_matrix_inv_path);
+    std::cout << node_calculator.maxvol_matrix_inv.sizes() << std::endl;
 }
 
 
 
 TEST_F(AI2PotNodeCalculatorTest, predict_gamma_global)
 {
-    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank, maxvol_matrix_inv_path);
     node_calculator.construct_mlff_input(
         inum,
         ilist,
@@ -282,24 +281,23 @@ TEST_F(AI2PotNodeCalculatorTest, predict_gamma_global)
     torch::autograd::variable_list nblist_info = node_calculator.get_mlff_input();
     at::Tensor maxvol_matrix_inv_tensor = node_calculator.load_matrix_matrix_inv(maxvol_matrix_inv_path);
 
-    torch::autograd::variable_list output = node_calculator.predict_gamma_gloal(
+    torch::autograd::variable_list output = node_calculator.predict_gamma_global(
         nblist_info[0],
         nblist_info[1],
         nblist_info[2],
         nblist_info[3],
         nblist_info[4],
         nblist_info[5],
-        nblist_info[6],
-        maxvol_matrix_inv_tensor);
+        nblist_info[6]);
     
-    std::cout << output[0] << std::endl;
+    std::cout << "\t1.1. Global gamma = " << output[0] << std::endl;
 }
 
 
 
 TEST_F(AI2PotNodeCalculatorTest, predict_gamma_local)
 {
-    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank);
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank, maxvol_matrix_inv_path);
     node_calculator.construct_mlff_input(
         inum,
         ilist,
@@ -320,11 +318,9 @@ TEST_F(AI2PotNodeCalculatorTest, predict_gamma_local)
         nblist_info[3],
         nblist_info[4],
         nblist_info[5],
-        nblist_info[6],
-        maxvol_matrix_inv_tensor);
+        nblist_info[6]);
     
-    std::cout << output[0] << std::endl;    
-    std::cout << output[1] << std::endl; 
+    std::cout << "\t1.1. Local gamma = " << output[0] << std::endl;    
 }
 
 
@@ -388,6 +384,45 @@ TEST_F(AI2PotNodeCalculatorTest, construct_mlff_input)
     std::cout << "\t1. bilist_tensor = " << output[1] << std::endl;
 }
 
+
+TEST_F(AI2PotNodeCalculatorTest, calculate_local_gamma_for_clmp) {
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank, maxvol_matrix_inv_path);
+    node_calculator.construct_mlff_input(
+        inum,
+        ilist,
+        numneigh,
+        firstneigh_2d,
+        x,
+        types,
+        nghost,
+        lmp2model_index,
+        NEIGHMASK);
+
+    double local_gamma = 0;
+    node_calculator.calculate_local_gamma_for_clmp(local_gamma);
+
+    std::cout << "\t1. local gamma = " << local_gamma << std::endl;
+}
+
+
+TEST_F(AI2PotNodeCalculatorTest, calculate_global_gamma_for_clmp) {
+    AI2PotNodeCalculator node_calculator = AI2PotNodeCalculator(pt_path, node_rank, maxvol_matrix_inv_path);
+    node_calculator.construct_mlff_input(
+        inum,
+        ilist,
+        numneigh,
+        firstneigh_2d,
+        x,
+        types,
+        nghost,
+        lmp2model_index,
+        NEIGHMASK);
+
+    double global_gamma = 0;
+    node_calculator.calculate_global_gamma_for_clmp(global_gamma);
+
+    std::cout << "\t1. global gamma = " << global_gamma << std::endl;
+}
 
 
 int main(int argc, char **argv) {

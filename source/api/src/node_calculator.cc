@@ -53,7 +53,42 @@ AI2PotNodeCalculator::AI2PotNodeCalculator(
     else if (model.hasattr("rmax_radial"))
         this->potential_type = "AI2POT-NEP";
     else
-        this->potential_type = "AI2Pot-custom";    
+        this->potential_type = "AI2Pot-custom";
+}
+
+
+AI2PotNodeCalculator::AI2PotNodeCalculator(
+    std::string pt_path,
+    int node_rank,
+    std::string maxvol_matrix_path)
+{
+    // Step 0.
+    torch::jit::getExecutorMode() = false;
+    if (torch::cuda::is_available()) {
+        this->device = torch::Device(torch::kCUDA, node_rank);
+        c10::cuda::set_device(this->device.index());
+    }
+
+    // Step 1.
+    this->model = torch::jit::load(pt_path);
+    this->model.to(this->device);
+    this->model.eval();
+
+    this->int_options = c10::TensorOptions().device(this->device).dtype(torch::kInt32);
+    this->float_options = c10::TensorOptions().device(this->device).dtype(this->torch_float_dtype);
+
+    // Step 2.
+    if (model.hasattr("mtp_level") && model.hasattr("num_neurons"))
+        this->potential_type = "AI2POT-NNMTP";
+    else if (model.hasattr("mtp_level"))
+        this->potential_type = "AI2POT-MTP";
+    else if (model.hasattr("rmax_radial"))
+        this->potential_type = "AI2POT-NEP";
+    else
+        this->potential_type = "AI2Pot-custom";
+    
+    // Step 3.
+    this->maxvol_matrix_inv = this->load_matrix_matrix_inv(maxvol_matrix_path);
 }
 
 
@@ -112,15 +147,14 @@ torch::autograd::variable_list AI2PotNodeCalculator::predict_efv(
 }
 
 
-torch::autograd::variable_list AI2PotNodeCalculator::predict_gamma_gloal(
+torch::autograd::variable_list AI2PotNodeCalculator::predict_gamma_global(
     const at::Tensor& binum_tensor,
     const at::Tensor& bilist_tensor,
     const at::Tensor& bnumneigh_tensor,
     const at::Tensor& bfirstneigh_tensor,
     const at::Tensor& brcs_tensor,
     const at::Tensor& btypes_tensor,
-    const at::Tensor& bnghost_tensor,
-    const at::Tensor& maxvol_matrix_inv)
+    const at::Tensor& bnghost_tensor)
 {
     at::Tensor bgamma_structure_tensor = this->model.get_method("predict_gamma_global")(
         {
@@ -131,7 +165,7 @@ torch::autograd::variable_list AI2PotNodeCalculator::predict_gamma_gloal(
             brcs_tensor,
             btypes_tensor,
             bnghost_tensor,
-            maxvol_matrix_inv
+            this->maxvol_matrix_inv
         }).toTensor();
     
     return {bgamma_structure_tensor};
@@ -145,8 +179,7 @@ torch::autograd::variable_list AI2PotNodeCalculator::predict_gamma_local(
     const at::Tensor& bfirstneigh_tensor,
     const at::Tensor& brcs_tensor,
     const at::Tensor& btypes_tensor,
-    const at::Tensor& bnghost_tensor,
-    const at::Tensor& maxvol_matrix_inv)
+    const at::Tensor& bnghost_tensor)
 {
     c10::intrusive_ptr<c10::ivalue::Tuple> output = this->model.get_method("predict_gamma_local")(
         {
@@ -157,13 +190,13 @@ torch::autograd::variable_list AI2PotNodeCalculator::predict_gamma_local(
             brcs_tensor,
             btypes_tensor,
             bnghost_tensor,
-            maxvol_matrix_inv
+            this->maxvol_matrix_inv
         }).toTuple();
     
     at::Tensor bgamma_structures_tensor = output->elements()[0].toTensor();
     at::Tensor bgamma_atoms_tensor = output->elements()[1].toTensor();
 
-    return {bgamma_structures_tensor, bgamma_atoms_tensor};
+    return {bgamma_structures_tensor};
 }
 
 
@@ -372,4 +405,34 @@ void AI2PotNodeCalculator::calculate_for_clmp(
         virial[4] += (double)bvirial_ptr[2];
         virial[5] += (double)bvirial_ptr[5];
     }
+}
+
+
+void AI2PotNodeCalculator::calculate_local_gamma_for_clmp(double& local_gamma)
+{
+    at::Tensor gamma_structure_tensor = this->predict_gamma_local(
+        this->binum_tensor,
+        this->bilist_tensor,
+        this->bnumneigh_tensor,
+        this->bfirstneigh_tensor,
+        this->brcs_tensor,
+        this->btypes_tensor,
+        bnghost_tensor)[0];
+
+    local_gamma = gamma_structure_tensor[0].item<double>();
+}
+
+
+void AI2PotNodeCalculator::calculate_global_gamma_for_clmp(double& global_gamma)
+{
+    at::Tensor gamma_structure_tensor = this->predict_gamma_global(
+        this->binum_tensor,
+        this->bilist_tensor,
+        this->bnumneigh_tensor,
+        this->bfirstneigh_tensor,
+        this->brcs_tensor,
+        this->btypes_tensor,
+        bnghost_tensor)[0];
+
+    global_gamma = gamma_structure_tensor[0].item<double>();
 }

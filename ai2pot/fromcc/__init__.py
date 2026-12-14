@@ -201,3 +201,39 @@ else:
     nepToEFLossOp = torch.ops.nep.nepToEFLossOp
     nepToLossOp = torch.ops.nep.nepToLossOp
     nepToDescriptorsOp = torch.ops.nep.nepToDescriptorsOp
+
+
+# 5. mtpr_rt (optional, CUDA-only)
+mtpr_rt_lib_dir:str = os.path.join(ai2pot_lib_dir, "descriptor", "mtpr_rt") if os.getenv("AI2POT_PATH") else ai2pot_lib_dir
+mtpr_rt_bind_cuda_so_path: str = os.path.join(mtpr_rt_lib_dir, "libmtpr_rt_bind_cuda.so")
+if (not IS_DARWIN) and torch.cuda.is_available() and os.path.exists(mtpr_rt_bind_cuda_so_path):
+    torch.ops.load_library(mtpr_rt_bind_cuda_so_path)
+    linearMtpToEFVOpRt = torch.ops.mtpr_rt.linearMtpToEFVOp_rt
+    linearMtpToEFOpRt = torch.ops.mtpr_rt.linearMtpToEFOp_rt
+else:
+    linearMtpToEFVOpRt = None
+    linearMtpToEFOpRt = None
+
+
+# 6. nnmtp_rt (optional, CUDA-only)
+nnmtp_rt_lib_dir:str = os.path.join(ai2pot_lib_dir, "descriptor", "nnmtp_rt") if os.getenv("AI2POT_PATH") else ai2pot_lib_dir
+nnmtp_rt_bind_cuda_so_path: str = os.path.join(nnmtp_rt_lib_dir, "libnnmtp_rt_bind_cuda.so")
+if (not IS_DARWIN) and torch.cuda.is_available() and os.path.exists(nnmtp_rt_bind_cuda_so_path):
+    torch.ops.load_library(nnmtp_rt_bind_cuda_so_path)
+    nnMtpToEFVOpRt = torch.ops.nnmtp_rt.nnMtpToEFVOp_rt
+    nnMtpToEFOpRt = torch.ops.nnmtp_rt.nnMtpToEFOp_rt
+else:
+    nnMtpToEFVOpRt = None
+    nnMtpToEFOpRt = None
+
+
+# 7. nep_rt (optional, CUDA-only)
+nep_rt_lib_dir:str = os.path.join(ai2pot_lib_dir, "descriptor", "nep_rt") if os.getenv("AI2POT_PATH") else ai2pot_lib_dir
+nep_rt_bind_cuda_so_path: str = os.path.join(nep_rt_lib_dir, "libnep_rt_bind_cuda.so")
+if (not IS_DARWIN) and torch.cuda.is_available() and os.path.exists(nep_rt_bind_cuda_so_path):
+    torch.ops.load_library(nep_rt_bind_cuda_so_path)
+    nepToEFVOpRt = torch.ops.nep_rt.nepToEFVOp_rt
+    nepToEFOpRt = torch.ops.nep_rt.nepToEFOp_rt
+else:
+    nepToEFVOpRt = None
+    nepToEFOpRt = None

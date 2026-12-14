@@ -27,7 +27,9 @@ from ai2pot.fromcc import (mtpParamOp,
                            linearMtpToEFLossOp,
                            linearMtpToEsitesOp,
                            linearMtpToDescriptorsOp,
-                           linearMtpToEsitesJacobianOp)
+                           linearMtpToEsitesJacobianOp,
+                           linearMtpToEFVOpRt,
+                           linearMtpToEFOpRt)
 
 
 class LinearMtp(nn.Module):
@@ -445,7 +447,137 @@ class LinearMtp(nn.Module):
         bforce_tensor = bforce_tensor / conv_force
 
         return betot_tensor, bforce_tensor
-    
+
+
+    @torch.jit.ignore
+    def predict_efv_rt(self,
+                       binum_tensor: torch.Tensor,
+                       bilist_tensor: torch.Tensor,
+                       bnumneigh_tensor: torch.Tensor,
+                       bfirstneigh_tensor: torch.Tensor,
+                       brcs_tensor: torch.Tensor,
+                       btypes_tensor: torch.Tensor,
+                       bnghost_tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if (linearMtpToEFVOpRt is None):
+            raise RuntimeError(
+                "predict_efv_rt() requires the CUDA build of the mtpr_rt extension."
+            )
+        #
+        conv_energy: float = float( self.conv_energy_tensor.item() )
+        conv_length: float = float( self.conv_length_tensor.item() )
+        conv_force: float = conv_energy / conv_length
+        conv_virial: float = conv_energy
+
+        brcs_tensor_norm: torch.Tensor = brcs_tensor * conv_length
+
+        rmax_norm: float = self.rmax * conv_length
+        rmin_norm: float = self.rmin * conv_length
+        zbl_rmax_norm: float = self.zbl_rmax * conv_length
+        zbl_typewise_factor_norm: float = self.zbl_typewise_factor * conv_length
+
+        type_bias_norm: torch.Tensor = self.type_bias_tensor * conv_energy
+        zbl_cks_norm: torch.Tensor = self.zbl_cks_tensor * conv_length * conv_energy
+        zbl_dks_norm: torch.Tensor = self.zbl_dks_tensor / conv_length
+
+        #
+        betot_tensor, bforce_tensor, bvirial_tensor = linearMtpToEFVOpRt(
+            self.chebyshev_size,
+            self.scaling,
+            self.coeffs_tensor,
+            self.linear_coeffs_tensor,
+            type_bias_norm,
+            self.alpha_moments_count,
+            self.alpha_index_basic_tensor,
+            self.alpha_index_times_tensor,
+            self.alpha_moment_mapping_tensor,
+            self.nmus,
+            binum_tensor,
+            bilist_tensor,
+            bnumneigh_tensor,
+            bfirstneigh_tensor,
+            brcs_tensor_norm,
+            btypes_tensor,
+            self.type_map_tensor,
+            bnghost_tensor[0].item(),
+            rmax_norm,
+            rmin_norm,
+            self.q_scaler_tensor,
+            zbl_rmax_norm,
+            zbl_typewise_factor_norm,
+            zbl_cks_norm,
+            zbl_dks_norm)
+
+        #
+        betot_tensor = betot_tensor / conv_energy
+        bforce_tensor = bforce_tensor / conv_force
+        bvirial_tensor = bvirial_tensor / conv_virial
+
+        return betot_tensor, bforce_tensor, bvirial_tensor
+
+
+    @torch.jit.ignore
+    def predict_ef_rt(self,
+                      binum_tensor: torch.Tensor,
+                      bilist_tensor: torch.Tensor,
+                      bnumneigh_tensor: torch.Tensor,
+                      bfirstneigh_tensor: torch.Tensor,
+                      brcs_tensor: torch.Tensor,
+                      btypes_tensor: torch.Tensor,
+                      bnghost_tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if (linearMtpToEFOpRt is None):
+            raise RuntimeError(
+                "predict_ef_rt() requires the CUDA build of the mtpr_rt extension."
+            )
+        #
+        conv_energy: float = float( self.conv_energy_tensor.item() )
+        conv_length: float = float( self.conv_length_tensor.item() )
+        conv_force: float = conv_energy / conv_length
+
+        brcs_tensor_norm: torch.Tensor = brcs_tensor * conv_length
+
+        rmax_norm: float = self.rmax * conv_length
+        rmin_norm: float = self.rmin * conv_length
+        zbl_rmax_norm: float = self.zbl_rmax * conv_length
+        zbl_typewise_factor_norm: float = self.zbl_typewise_factor * conv_length
+
+        type_bias_norm: torch.Tensor = self.type_bias_tensor * conv_energy
+        zbl_cks_norm: torch.Tensor = self.zbl_cks_tensor * conv_length * conv_energy
+        zbl_dks_norm: torch.Tensor = self.zbl_dks_tensor / conv_length
+
+        #
+        betot_tensor, bforce_tensor = linearMtpToEFOpRt(
+            self.chebyshev_size,
+            self.scaling,
+            self.coeffs_tensor,
+            self.linear_coeffs_tensor,
+            type_bias_norm,
+            self.alpha_moments_count,
+            self.alpha_index_basic_tensor,
+            self.alpha_index_times_tensor,
+            self.alpha_moment_mapping_tensor,
+            self.nmus,
+            binum_tensor,
+            bilist_tensor,
+            bnumneigh_tensor,
+            bfirstneigh_tensor,
+            brcs_tensor_norm,
+            btypes_tensor,
+            self.type_map_tensor,
+            bnghost_tensor[0].item(),
+            rmax_norm,
+            rmin_norm,
+            self.q_scaler_tensor,
+            zbl_rmax_norm,
+            zbl_typewise_factor_norm,
+            zbl_cks_norm,
+            zbl_dks_norm)
+
+        #
+        betot_tensor = betot_tensor / conv_energy
+        bforce_tensor = bforce_tensor / conv_force
+
+        return betot_tensor, bforce_tensor
+
 
     @torch.jit.ignore
     def predict_e_sites(self,

@@ -36,6 +36,7 @@ AI2Pot is compiled against the PyTorch and NumPy versions installed in the activ
 | Build a wheel with `AI2Pot-cli` (recommended) | You want to build AI2Pot once and reuse the wheel in the same environment | [Install from a wheel](docs/install-wheel.md) |
 | Install from source | You prefer a manual installation, or you are developing AI2Pot | [Install from source](docs/install-source.md) |
 | Install the LAMMPS interface | You need `pair_style ai2pot` in LAMMPS | [Install LAMMPS with AI2Pot](docs/install-lammps.md) |
+| Install the high-throughput Kokkos pair | You need `pair_style ai2pot_rt/kk` in a Kokkos/CUDA-enabled LAMMPS | [Install the Kokkos pair](docs/install-lammps-kokkos.md) |
 
 ### Verify the installation
 
@@ -47,6 +48,8 @@ $ python -c "import ai2pot.fromcc"
 ## LAMMPS Interface
 
 AI2Pot provides a LAMMPS interface through `pair_style ai2pot`. See [Install LAMMPS with AI2Pot](docs/install-lammps.md) for build and usage instructions.
+
+For maximum throughput with MTP models, `pair_style ai2pot_rt/kk` consumes the LAMMPS Kokkos device neighbor list directly and runs the MTP inference on the GPU. See [Install and use the ai2pot_rt/kk Kokkos pair](docs/install-lammps-kokkos.md).
 
 ## Citation
 

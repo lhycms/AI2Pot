@@ -175,10 +175,10 @@ class LinearMtpMaxvolGenerator(object):
             row[j] -= 1.0
             col: torch.Tensor = C_matrix[:, j].clone()
             C_matrix.addmm_(
-            col[:, None],
-            row[None, :],
-            beta=1.0,
-            alpha=-1.0 / pivot)
+                col[:, None],
+                row[None, :],
+                beta=1.0,
+                alpha=-1.0 / pivot)
             
             selected[j] = i
         else:

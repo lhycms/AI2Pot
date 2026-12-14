@@ -33,6 +33,11 @@ public:
     AI2PotClmpCalculator(
         std::string pt_path,
         int node_rank);
+    
+    AI2PotClmpCalculator(
+        std::string pt_path,
+        int node_rank,
+        std::string maxvol_matrix_inv_path);
 
     ~AI2PotClmpCalculator();
     
@@ -55,6 +60,10 @@ public:
         int nghost,
         int eflag_global,
         int vflag_global);
+    
+    void find_local_gamma_for_clmp(double &local_gamma);
+
+    void find_global_gamma_for_clmp(double &global_gamma);
 
     const std::string get_potential_type();
 
