@@ -156,15 +156,9 @@ template <typename CoordType>
 static __device__ __forceinline__
 void rt_nep_decode_lm(int rem, int& l, int& mp)
 {
-    int r = rem;
-    l = 1;
-    int cnt = 3;
-    while (r >= cnt) {
-        r -= cnt;
-        l += 1;
-        cnt += 2;
-    }
-    mp = r;
+    // The supported l=1..4 groups start at indices 0, 3, 8 and 15.
+    l = 1 + (rem >= 3) + (rem >= 8) + (rem >= 15);
+    mp = rem - (l*l - 1);
 }
 
 
@@ -479,24 +473,17 @@ void rt_zbl_phi(CoordType& phi,
 }
 
 
-// 5.1. Per-neighbor S/D sums: S_mu = sum_xi coeff*A(xi),
-//      D_mu = sum_xi coeff*dA/dr. Written directly to the shared cache row
-//      (no local arrays / register pressure).
+// 5.1. One coefficient row per thread. Accumulate its value and radial
+// derivative together without storing intermediate Chebyshev polynomials.
 template <typename CoordType>
 static __device__ __forceinline__
-void rt_nep_sd_rows(CoordType* S_row,
-                    CoordType* D_row,
-                    const CoordType* coeff,
-                    int nbas,
-                    int cheb,
-                    CoordType rmax,
-                    CoordType distance_ij)
+void rt_nep_sd_channel(CoordType& sum,
+                       CoordType& deriv,
+                       const CoordType* coeff,
+                       int cheb,
+                       CoordType rmax,
+                       CoordType distance_ij)
 {
-    for (int mu=0; mu<nbas; mu++) {
-        S_row[mu] = (CoordType)0.0;
-        D_row[mu] = (CoordType)0.0;
-    }
-
     CoordType ratio = distance_ij / rmax - (CoordType)1.0;
     CoordType uu = (CoordType)2.0 * ratio * ratio - (CoordType)1.0;
     CoordType uu_coeff = (CoordType)4.0 / rmax * ratio;
@@ -513,11 +500,8 @@ void rt_nep_sd_rows(CoordType* S_row,
         CoordType dv0 = uc_half * dT0;
         CoordType val = sw * v0;
         CoordType der = dsw * v0 + sw * dv0;
-        for (int mu=0; mu<nbas; mu++) {
-            const CoordType cf = coeff[mu*cheb];
-            S_row[mu] += cf * val;
-            D_row[mu] += cf * der;
-        }
+        sum += coeff[0] * val;
+        deriv += coeff[0] * der;
     }
     if (cheb > 1) {
         CoordType T1 = uu;
@@ -526,11 +510,8 @@ void rt_nep_sd_rows(CoordType* S_row,
         CoordType dv1 = uc_half * dT1;
         CoordType val = sw * v1;
         CoordType der = dsw * v1 + sw * dv1;
-        for (int mu=0; mu<nbas; mu++) {
-            const CoordType cf = coeff[mu*cheb + 1];
-            S_row[mu] += cf * val;
-            D_row[mu] += cf * der;
-        }
+        sum += coeff[1] * val;
+        deriv += coeff[1] * der;
         for (int ii=2; ii<cheb; ii++) {
             CoordType Tn = (CoordType)2.0 * uu * T1 - T0;
             CoordType dTn = (CoordType)2.0 * T1 + (CoordType)2.0 * uu * dT1 - dT0;
@@ -538,11 +519,8 @@ void rt_nep_sd_rows(CoordType* S_row,
             CoordType dvn = uc_half * dTn;
             val = sw * vn;
             der = dsw * vn + sw * dvn;
-            for (int mu=0; mu<nbas; mu++) {
-                const CoordType cf = coeff[mu*cheb + ii];
-                S_row[mu] += cf * val;
-                D_row[mu] += cf * der;
-            }
+            sum += coeff[ii] * val;
+            deriv += coeff[ii] * der;
             T0 = T1;
             dT0 = dT1;
             T1 = Tn;
@@ -723,7 +701,7 @@ void find_efv_nep_rt_kernel(
     __syncthreads();
 
     // 6.5a. Neighbour cache build (thread per cached neighbour):
-    //       S/D radial+angular sums, Blm values, d^{-l} and the vector.
+    //       Geometry, Blm values and inverse powers precede the channel sums.
     const int ncache_n = min(snumneigh, ncache);
     for (int n=tid; n<ncache_n; n+=bdim) {
         const CoordType v0 = srcs[n][0];
@@ -735,38 +713,19 @@ void find_efv_nep_rt_kernel(
         s_vec[n*3 + 2] = v2;
         s_dist[n] = dist;
 
-        const int type_outer = types[sfirstneigh[n]];
-        const CoordType* rad_coeff = coeffs
-            + (type_central * ntypes + type_outer) * type_pair_stride;
-        const CoordType* ang_coeff = rad_coeff + n_radial_basis * cheb;
-
-        if (dist <= rmax_radial) {
-            rt_nep_sd_rows<CoordType>(s_Srad + n*n_radial_basis,
-                                      s_Drad + n*n_radial_basis,
-                                      rad_coeff,
-                                      n_radial_basis, cheb,
-                                      rmax_radial, dist);
-        } else {
-            for (int mu=0; mu<n_radial_basis; mu++) {
-                s_Srad[n*n_radial_basis + mu] = (CoordType)0.0;
-                s_Drad[n*n_radial_basis + mu] = (CoordType)0.0;
-            }
-        }
-
         if ((nB > 0) && (dist <= rmax_radial) && (dist <= rmax_angular)) {
-            rt_nep_sd_rows<CoordType>(s_Sang + n*n_angular_basis,
-                                      s_Dang + n*n_angular_basis,
-                                      ang_coeff,
-                                      n_angular_basis, cheb,
-                                      rmax_angular, dist);
             CoordType vec[3] = {v0, v1, v2};
-            for (int rem=0; rem<nB; rem++) {
-                int l;
-                int mp;
-                rt_nep_decode_lm<CoordType>(rem, l, mp);
-                CoordType B = (CoordType)0.0;
-                rt_nep_blm_val<CoordType>(&B, l, mp, vec, dist);
-                s_B[n*nB + rem] = B;
+            // Resolve the polynomial switches at compile time.
+            #pragma unroll
+            for (int l=1; l<=RT_L_MAX; ++l) {
+                if (l <= l_max) {
+                    #pragma unroll
+                    for (int mp=0; mp<=2*l; ++mp) {
+                        CoordType B = 0;
+                        rt_nep_blm_val(&B, l, mp, vec, dist);
+                        s_B[n*nB + (l*l - 1) + mp] = B;
+                    }
+                }
             }
             CoordType invd = (CoordType)1.0 / dist;
             CoordType acc = invd;
@@ -775,14 +734,37 @@ void find_efv_nep_rt_kernel(
                 acc *= invd;
             }
         } else {
-            for (int mu=0; mu<n_angular_basis; mu++) {
-                s_Sang[n*n_angular_basis + mu] = (CoordType)0.0;
-                s_Dang[n*n_angular_basis + mu] = (CoordType)0.0;
-            }
             for (int rem=0; rem<nB; rem++)
                 s_B[n*nB + rem] = (CoordType)0.0;
             for (int l=1; l<=l_max; l++)
                 s_invpow[n*(l_max+1) + l] = (CoordType)0.0;
+        }
+    }
+    __syncthreads();
+
+    // Each thread accumulates one basis channel in registers. Use the same
+    // cached distance for cutoff decisions in the forward and force paths.
+    const int channels = n_radial_basis + n_angular_basis;
+    for (int k=tid; k<ncache_n*channels; k+=bdim) {
+        const int n = k / channels;
+        const int mu = k - n * channels;
+        const bool radial = mu < n_radial_basis;
+        const CoordType dist = s_dist[n];
+        CoordType sum = 0, deriv = 0;
+        if (dist <= rmax_radial && (radial || (nB && dist <= rmax_angular))) {
+            const int outer = types[sfirstneigh[n]];
+            const CoordType* row = coeffs + (type_central * ntypes + outer)
+                                    * type_pair_stride + mu * cheb;
+            rt_nep_sd_channel(sum, deriv, row, cheb,
+                              radial ? rmax_radial : rmax_angular, dist);
+        }
+        if (radial) {
+            s_Srad[n*n_radial_basis + mu] = sum;
+            s_Drad[n*n_radial_basis + mu] = deriv;
+        } else {
+            const int i = n*n_angular_basis + mu - n_radial_basis;
+            s_Sang[i] = sum;
+            s_Dang[i] = deriv;
         }
     }
     __syncthreads();
@@ -871,10 +853,9 @@ void find_efv_nep_rt_kernel(
     if (ncache_n > 0) {
         for (int mu=tid; mu<n_radial_basis; mu+=bdim) {
             CoordType acc = (CoordType)0.0;
-            for (int n=0; n<ncache_n; n++) {
-                if (s_dist[n] <= rmax_radial)
-                    acc += s_Srad[n*n_radial_basis + mu];
-            }
+            // Out-of-cutoff channels were zeroed when the cache was filled.
+            for (int n=0; n<ncache_n; n++)
+                acc += s_Srad[n*n_radial_basis + mu];
             atomicAdd(&s_dod[mu], acc);
         }
     }
@@ -886,12 +867,10 @@ void find_efv_nep_rt_kernel(
             int mp;
             rt_nep_decode_lm<CoordType>(rem, l, mp);
             CoordType acc = (CoordType)0.0;
-            for (int n=0; n<ncache_n; n++) {
-                if ((s_dist[n] <= rmax_radial) && (s_dist[n] <= rmax_angular))
-                    acc += s_Sang[n*n_angular_basis + mu]
-                           * s_B[n*nB + rem]
-                           * s_invpow[n*(l_max+1) + l];
-            }
+            for (int n=0; n<ncache_n; n++)
+                acc += s_Sang[n*n_angular_basis + mu]
+                       * s_B[n*nB + rem]
+                       * s_invpow[n*(l_max+1) + l];
             atomicAdd(&s_mom[c], acc);
         }
     }
@@ -993,7 +972,7 @@ void find_efv_nep_rt_kernel(
         const CoordType v0 = srcs[n][0];
         const CoordType v1 = srcs[n][1];
         const CoordType v2 = srcs[n][2];
-        const CoordType dist = sqrt(v0*v0 + v1*v1 + v2*v2);
+        const CoordType dist = n < ncache_n ? s_dist[n] : sqrt(v0*v0 + v1*v1 + v2*v2);
         if (dist > rmax_radial)
             continue;
 
@@ -1024,18 +1003,19 @@ void find_efv_nep_rt_kernel(
                 rt_nep_blm_der2xyz<CoordType>(B_ders, l, mp, vec, dist);
 
                 const CoordType C = s_invpow[n*(l_max+1) + l];
-                const CoordType C_ders0 = -(CoordType)l * C * inv_dist * inv_dist * v0;
-                const CoordType C_ders1 = -(CoordType)l * C * inv_dist * inv_dist * v1;
-                const CoordType C_ders2 = -(CoordType)l * C * inv_dist * inv_dist * v2;
-
+                // B, grad(B) and C are independent of the angular channel.
+                CoordType sum = 0, deriv = 0;
                 for (int mu=0; mu<n_angular_basis; mu++) {
                     const CoordType wgt = s_dmom[mu*nB + lane];
-                    const CoordType s_mu = s_Sang[n*n_angular_basis + mu];
-                    const CoordType d_mu = s_Dang[n*n_angular_basis + mu] * inv_dist;
-                    f0 += wgt * (v0 * d_mu * B * C + s_mu * (B_ders[0]*C + B*C_ders0));
-                    f1 += wgt * (v1 * d_mu * B * C + s_mu * (B_ders[1]*C + B*C_ders1));
-                    f2 += wgt * (v2 * d_mu * B * C + s_mu * (B_ders[2]*C + B*C_ders2));
+                    sum += wgt * s_Sang[n*n_angular_basis + mu];
+                    deriv += wgt * s_Dang[n*n_angular_basis + mu];
                 }
+                const CoordType along = B * C * inv_dist
+                                        * (deriv - (CoordType)l * inv_dist * sum);
+                const CoordType scale = C * sum;
+                f0 += v0 * along + scale * B_ders[0];
+                f1 += v1 * along + scale * B_ders[1];
+                f2 += v2 * along + scale * B_ders[2];
             }
         } else {
             // 6.9.2. Tail neighbour: on-the-fly warp path.
