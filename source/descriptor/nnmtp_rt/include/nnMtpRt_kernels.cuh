@@ -78,11 +78,11 @@ void rt_find_switch_func(CoordType& val,
         val = (CoordType)0.0;
         der2r = (CoordType)0.0;
     } else if (distance_ij <= rmax) {
-        val = uu2 * uu * (-(CoordType)6.0 * uu2 + (CoordType)15.0 * uu - (CoordType)10.0)
-              + (CoordType)1.0;
-        der2r = (uu2 * uu2 * (-(CoordType)30.0)
-                 + uu2 * uu * (CoordType)60.0
-                 - uu2 * (CoordType)30.0) / (rmax - rmin);
+        // Factor the quintic and its derivative to avoid cancellation
+        // near the cutoff, where both approach zero.
+        const CoordType t = (CoordType)1.0 - uu;
+        val = t * t * t * ((CoordType)1.0 + (CoordType)3.0 * uu + (CoordType)6.0 * uu2);
+        der2r = -(CoordType)30.0 * uu2 * t * t / (rmax - rmin);
     } else {
         val = (CoordType)0.0;
         der2r = (CoordType)0.0;
@@ -649,25 +649,43 @@ void find_efv_nnmtp_rt_kernel(
 
         const int type_outer = types[sfirstneigh[n]];
         s_type[n] = type_outer;
-        const CoordType* coeff_base = coeffs
-            + (type_central * ntypes + type_outer) * nmus * cheb;
+    }
 
-        CoordType* S_row = s_S + n * nmus;
-        CoordType* D_row = s_D + n * nmus;
-        for (int mu=0; mu<nmus; mu++) {
-            S_row[mu] = (CoordType)0.0;
-            D_row[mu] = (CoordType)0.0;
-        }
-        for (int xi=0; xi<cheb; xi++) {
-            CoordType ch;
-            CoordType dch;
-            rt_cheb_single<CoordType>(ch, dch, xi, rmax, rmin, dist);
-            for (int mu=0; mu<nmus; mu++) {
-                const CoordType cf = coeff_base[mu*cheb + xi];
-                S_row[mu] += cf * ch;
-                D_row[mu] += cf * dch;
+    // Both stages must use the same rounded distance at the cutoff.
+    // Recomputing it can leave a channel unwritten when FMA contraction
+    // differs between the geometry and radial loops.
+    __syncthreads();
+    for (int q=tid; q<num_cached*nmus; q+=bdim) {
+        const int n = q % num_cached;
+        const int mu = q / num_cached;
+        const CoordType dist = s_dist[n];
+        if (dist > rmax)
+            continue;
+        const int outer = s_type[n];
+        const CoordType* coeff = coeffs + ((type_central*ntypes + outer)*nmus + mu)*cheb;
+        CoordType sw, ds;
+        rt_find_switch_func(sw, ds, rmax, rmin, dist);
+        const CoordType u = (2*dist - (rmax+rmin)) / (rmax-rmin);
+        const CoordType du = (CoordType)2 / (rmax-rmin);
+        CoordType v0 = 1, v1 = u, d0 = 0, d1 = 1;
+        CoordType sum = 0, deriv = 0;
+        for (int xi=0; xi<cheb; ++xi) {
+            if (xi >= 2) {
+                const CoordType v = 2*u*v1 - v0;
+                const CoordType d = 2*v1 + 2*u*d1 - d0;
+                v0 = v1;
+                v1 = v;
+                d0 = d1;
+                d1 = d;
             }
+            const CoordType value = xi == 0 ? v0 : v1;
+            const CoordType dv = xi == 0 ? d0 : d1;
+            const CoordType weight = coeff[xi];
+            sum += weight * (sw * value);
+            deriv += weight * (ds * value + sw * dv * du);
         }
+        s_S[n*nmus + mu] = sum;
+        s_D[n*nmus + mu] = deriv;
     }
 #endif
 
@@ -829,28 +847,40 @@ void find_efv_nnmtp_rt_kernel(
     __syncthreads();
 #else
     {
-        // Hidden activations: one warp per neuron, lanes over descriptors.
-        for (int p=warp; p<num_neurons; p+=nwarps) {
-            CoordType acc = (CoordType)0.0;
+        // A warp evaluates a tile of neurons, sharing the descriptor
+        // normalization. Preserve the original lane order within each dot.
+        constexpr int tile = 4;
+        for (int p=warp*tile; p<num_neurons; p+=nwarps*tile) {
+            CoordType dot[tile] = {};
             for (int k=lane; k<alpha_scalar_moments; k+=32) {
-                const int mom_idx = alpha_moment_mapping[k];
-                acc += w0_tc[(size_t)p * alpha_scalar_moments + k]
-                       * (s_mom[mom_idx] / q_scaler[k]);
+                const CoordType x = s_mom[alpha_moment_mapping[k]] / q_scaler[k];
+                #pragma unroll
+                for (int j=0; j<tile; ++j)
+                    if (p+j < num_neurons)
+                        dot[j] += w0_tc[(size_t)(p+j) * alpha_scalar_moments + k] * x;
             }
-            for (int offset=16; offset>0; offset>>=1)
-                acc += __shfl_down_sync(0xffffffff, acc, offset);
+            for (int offset=16; offset>0; offset>>=1) {
+                #pragma unroll
+                for (int j=0; j<tile; ++j)
+                    dot[j] += __shfl_down_sync(0xffffffff, dot[j], offset);
+            }
             if (lane == 0) {
-                const CoordType hidden = acc + b0_tc[p];
-                const CoordType h = rt_safe_tanh<CoordType>(hidden);
-                s_h[p] = h;
-                s_act[p] = w1_tc[p] * ((CoordType)1.0 - h * h);
+                #pragma unroll
+                for (int j=0; j<tile; ++j)
+                    if (p+j < num_neurons)
+                        s_h[p+j] = dot[j] + b0_tc[p+j];
             }
         }
         __syncthreads();
 
+        // Apply tanh across neurons and publish all reverse weights at
+        // the energy reduction barrier.
         CoordType partial = (CoordType)0.0;
-        for (int p=tid; p<num_neurons; p+=bdim)
-            partial += w1_tc[p] * s_h[p];
+        for (int p=tid; p<num_neurons; p+=bdim) {
+            const CoordType h = rt_safe_tanh<CoordType>(s_h[p]);
+            s_act[p] = w1_tc[p] * ((CoordType)1.0 - h * h);
+            partial += w1_tc[p] * h;
+        }
 
         for (int offset=16; offset>0; offset>>=1)
             partial += __shfl_down_sync(0xffffffff, partial, offset);
@@ -868,6 +898,7 @@ void find_efv_nnmtp_rt_kernel(
         // Reverse seeds: dmom[map[k]] = sum_p w1[p] (1 - h_p^2) w0[p,k] / q_k
         for (int k=tid; k<alpha_scalar_moments; k+=bdim) {
             CoordType acc = (CoordType)0.0;
+            #pragma unroll 4
             for (int p=0; p<num_neurons; p++)
                 acc += s_act[p] * w0_tc[(size_t)p * alpha_scalar_moments + k];
             s_dmom[alpha_moment_mapping[k]] += acc / q_scaler[k];
@@ -939,17 +970,11 @@ void find_efv_nnmtp_rt_kernel(
             const CoordType* invdp_p = s_invdp + n * RT_KMAX;
             const CoordType* cp_p = s_cp + n * RT_KMAX * 3;
 
-            const bool zero_x = fabs((double)vec[0]) < 1e-12;
-            const bool zero_y = fabs((double)vec[1]) < 1e-12;
-            const bool zero_z = fabs((double)vec[2]) < 1e-12;
-            CoordType h1 = (CoordType)0.0;
-            CoordType hk = (CoordType)0.0;
-            CoordType sx = (CoordType)0.0;
-            CoordType sy = (CoordType)0.0;
-            CoordType sz = (CoordType)0.0;
-            CoordType cx = (CoordType)0.0;
-            CoordType cy = (CoordType)0.0;
-            CoordType cz = (CoordType)0.0;
+            // Differentiate the Cartesian monomial directly. A zero
+            // exponent multiplies the clamped power by zero. No component
+            // division or special reduction is needed for axis-aligned bonds.
+            CoordType radial = 0;
+            CoordType ax = 0, ay = 0, az = 0;
             for (int i=lane; i<alpha_index_basic_count; i+=32) {
                 const CoordType dmom = s_dmom[i];
                 const int packed_basic = s_basic[i];
@@ -964,50 +989,17 @@ void find_efv_nnmtp_rt_kernel(
                 const CoordType w = s_S[n*nmus + mu];
                 const CoordType dw = s_D[n*nmus + mu];
                 const CoordType Mval = mult0 * powk;
-                const CoordType c2 = dmom * w * Mval;
 
-                h1 += dmom * dw * Mval;
-                hk += c2 * (CoordType)k;
-                sx += c2 * (CoordType)ex0;
-                sy += c2 * (CoordType)ex1;
-                sz += c2 * (CoordType)ex2;
-
-                // Direct derivative terms for axes whose coordinate is zero
-                // (the S_axis / vec_axis form is singular there).
-                if (zero_x && (ex0 != 0)) {
-                    const CoordType Bd = (CoordType)ex0 * cp_p[(ex0-1)*3 + 0]
-                                         * cp_p[ex1*3 + 1] * cp_p[ex2*3 + 2];
-                    cx += dmom * w * powk * Bd;
-                }
-                if (zero_y && (ex1 != 0)) {
-                    const CoordType Bd = (CoordType)ex1 * cp_p[ex0*3 + 0]
-                                         * cp_p[(ex1-1)*3 + 1] * cp_p[ex2*3 + 2];
-                    cy += dmom * w * powk * Bd;
-                }
-                if (zero_z && (ex2 != 0)) {
-                    const CoordType Bd = (CoordType)ex2 * cp_p[ex0*3 + 0]
-                                         * cp_p[ex1*3 + 1] * cp_p[(ex2-1)*3 + 2];
-                    cz += dmom * w * powk * Bd;
-                }
+                radial += dmom * Mval * (dw - w * k * inv_dist);
+                const CoordType fac = dmom * w * powk;
+                const CoordType x = cp_p[ex0*3], y = cp_p[ex1*3+1], z = cp_p[ex2*3+2];
+                ax += fac * ex0 * cp_p[max(0,ex0-1)*3] * y * z;
+                ay += fac * ex1 * x * cp_p[max(0,ex1-1)*3+1] * z;
+                az += fac * ex2 * x * y * cp_p[max(0,ex2-1)*3+2];
             }
-
-            for (int offset=16; offset>0; offset>>=1) {
-                h1 += __shfl_down_sync(0xffffffff, h1, offset);
-                hk += __shfl_down_sync(0xffffffff, hk, offset);
-                sx += __shfl_down_sync(0xffffffff, sx, offset);
-                sy += __shfl_down_sync(0xffffffff, sy, offset);
-                sz += __shfl_down_sync(0xffffffff, sz, offset);
-                cx += __shfl_down_sync(0xffffffff, cx, offset);
-                cy += __shfl_down_sync(0xffffffff, cy, offset);
-                cz += __shfl_down_sync(0xffffffff, cz, offset);
-            }
-
-            if (lane == 0) {
-                const CoordType inv2 = inv_dist * inv_dist;
-                f0 = vs0 * h1 - vec[0] * inv2 * hk + (zero_x ? cx : sx / vec[0]);
-                f1 = vs1 * h1 - vec[1] * inv2 * hk + (zero_y ? cy : sy / vec[1]);
-                f2 = vs2 * h1 - vec[2] * inv2 * hk + (zero_z ? cz : sz / vec[2]);
-            }
+            f0 = ax + vs0 * radial;
+            f1 = ay + vs1 * radial;
+            f2 = az + vs2 * radial;
         } else {
             const int type_outer_dense = type_outer;
             for (int i=lane; i<alpha_index_basic_count; i+=32) {
