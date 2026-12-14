@@ -19,10 +19,11 @@
 */
 
 #include "ai2pot_rt_lmp_kernels.h"
+#include <cfloat>
 
 
 // Keep the K nearest neighbours of each atom at the front of the padded row,
-// matching the neighbour-cache capacity of the mtpr_rt kernel (48).
+// so close neighbours tend to stay in the model cache between rebuilds.
 #define AI2POT_RT_PACK_CACHE 48
 
 
@@ -37,8 +38,7 @@ __global__ void ai2pot_rt_pack_neighbors_kernel(int *bilist,
                                                 const double *x,
                                                 int nlocal,
                                                 int umax,
-                                                int neighmask,
-                                                double rcut2)
+                                                int neighmask)
 {
     const int ii = blockIdx.x * blockDim.x + threadIdx.x;
     if (ii >= nlocal)
@@ -68,11 +68,6 @@ __global__ void ai2pot_rt_pack_neighbors_kernel(int *bilist,
         const double dz = xn[2] - xc[2];
         const double d2d = dx*dx + dy*dy + dz*dz;
 
-        // The model never reads neighbours beyond its cutoff; drop them so
-        // the per-step kernels iterate only over contributing neighbours.
-        if (d2d > rcut2)
-            continue;
-
         const float d2 = (float)d2d;
         int pos;
         if (count >= keep) {
@@ -98,16 +93,10 @@ __global__ void ai2pot_rt_pack_neighbors_kernel(int *bilist,
         bfirstneigh[(long long)center * umax + (out++)] =
             row[(long long)sel[k] * jstride] & neighmask;
 
-    // Remaining in-cutoff neighbours in LAMMPS order; selected ones excluded.
+    // Skin neighbours can move inside the cutoff before the next rebuild.
+    // Preserve all unselected entries in LAMMPS order.
     for (int j=0; j<num && out<umax; j++) {
         const int neighbor = row[(long long)j * jstride] & neighmask;
-        const double *xn = x + (long long)neighbor * 3;
-        const double dx = xn[0] - xc[0];
-        const double dy = xn[1] - xc[1];
-        const double dz = xn[2] - xc[2];
-        if (dx*dx + dy*dy + dz*dz > rcut2)
-            continue;
-
         bool chosen = false;
         for (int k=0; k<count; k++) {
             if (sel[k] == j) {
@@ -181,74 +170,100 @@ __global__ void ai2pot_rt_reduce_ghost_force_kernel(double *f,
 }
 
 
+// One warp per centre. Compact in candidate order without a counter atomic
+// or a block barrier. Every lane participates even in the last partial tile.
 __global__ void ai2pot_rt_build_rcs_kernel(float *rcs,
+                                          int *numneigh,
+                                          int *firstneigh,
                                           const double *x,
                                           const int *ilist,
-                                          const int *numneigh,
-                                          const int *firstneigh,
+                                          const int *candidate_counts,
+                                          const int *candidate_indices,
                                           int nlocal,
                                           int umax,
-                                          float conv_length)
+                                          float conv_length,
+                                          float cutoff2)
 {
-    const int ii = blockIdx.x;
+    const int ii = blockIdx.x * (blockDim.x / warpSize) + threadIdx.x / warpSize;
     if (ii >= nlocal)
         return;
 
+    const int lane = threadIdx.x % warpSize;
     const int center = ilist[ii];
-    const int num = numneigh[center];
-    const double *x_center = x + (long long)center * 3;
-
-    for (int j=threadIdx.x; j<num; j+=blockDim.x) {
-        const int neighbor = firstneigh[(long long)center * umax + j];
-        const double *x_neighbor = x + (long long)neighbor * 3;
-        float *out = rcs + ((long long)center * umax + j) * 3;
-        out[0] = (float)(x_neighbor[0] - x_center[0]) * conv_length;
-        out[1] = (float)(x_neighbor[1] - x_center[1]) * conv_length;
-        out[2] = (float)(x_neighbor[2] - x_center[2]) * conv_length;
+    const int count = candidate_counts[center];
+    const long long row = (long long)center * umax;
+    const double *xc = x + (long long)center * 3;
+    int out = 0;
+    for (int base=0; base<count; base+=warpSize) {
+        const int j = base + lane;
+        int neighbor = 0;
+        float dx = 0, dy = 0, dz = 0;
+        bool keep = false;
+        if (j < count) {
+            neighbor = candidate_indices[row + j];
+            const double *xn = x + (long long)neighbor * 3;
+            dx = (float)(xn[0] - xc[0]) * conv_length;
+            dy = (float)(xn[1] - xc[1]) * conv_length;
+            dz = (float)(xn[2] - xc[2]) * conv_length;
+            keep = dx*dx + dy*dy + dz*dz <= cutoff2;
+        }
+        const unsigned mask = __ballot_sync(0xffffffffu, keep);
+        if (keep) {
+            const int slot = out + __popc(mask & ((1u << lane) - 1u));
+            firstneigh[row + slot] = neighbor;
+            float *v = rcs + (row + slot) * 3;
+            v[0] = dx;
+            v[1] = dy;
+            v[2] = dz;
+        }
+        out += __popc(mask);
     }
+    if (lane == 0)
+        numneigh[center] = out;
 }
 
 
-void ai2pot_rt_build_rcs_launcher(float *d_rcs,
-                                  const double *d_x,
-                                  const int *d_ilist,
-                                  const int *d_numneigh,
-                                  const int *d_firstneigh,
-                                  int nlocal,
-                                  int umax,
-                                  float conv_length,
-                                  cudaStream_t stream)
+void ai2pot_rt_compact_rcs_launcher(float *d_rcs,
+                                    int *d_numneigh,
+                                    int *d_firstneigh,
+                                    const double *d_x,
+                                    const int *d_ilist,
+                                    const int *d_candidate_counts,
+                                    const int *d_candidate_indices,
+                                    int nlocal,
+                                    int umax,
+                                    float conv_length,
+                                    float cutoff_norm,
+                                    cudaStream_t stream)
 {
     if (nlocal <= 0)
         return;
 
-    const int threads = 128;
-    ai2pot_rt_build_rcs_kernel<<<nlocal, threads, 0, stream>>>(
-        d_rcs,
-        d_x,
-        d_ilist,
-        d_numneigh,
-        d_firstneigh,
-        nlocal,
-        umax,
-        conv_length);
+    // Conservative prefilter only. Keep a rounding margin for the FP32
+    // dot product and sqrt. The model applies the exact physical cutoff.
+    const float cutoff2 = cutoff_norm * cutoff_norm * (1.0f + 8.0f * FLT_EPSILON);
+    constexpr int threads = 128;
+    constexpr int warps = threads / 32;
+    const int blocks = (nlocal + warps - 1) / warps;
+    ai2pot_rt_build_rcs_kernel<<<blocks, threads, 0, stream>>>(
+        d_rcs, d_numneigh, d_firstneigh, d_x, d_ilist,
+        d_candidate_counts, d_candidate_indices, nlocal, umax, conv_length, cutoff2);
 }
 
 
-void ai2pot_rt_pack_neighbors_launcher(int *d_bilist,
-                                       int *d_bnumneigh,
-                                       int *d_bfirstneigh,
-                                       const int *d_ilist,
-                                       const int *d_numneigh,
-                                       const int *d_neighbors,
-                                       int atom_stride,
-                                       int neigh_stride,
-                                       const double *d_x,
-                                       int nlocal,
-                                       int umax,
-                                       int neighmask,
-                                       double rcut2,
-                                       cudaStream_t stream)
+void ai2pot_rt_pack_candidates_launcher(int *d_bilist,
+                                        int *d_bnumneigh,
+                                        int *d_bfirstneigh,
+                                        const int *d_ilist,
+                                        const int *d_numneigh,
+                                        const int *d_neighbors,
+                                        int atom_stride,
+                                        int neigh_stride,
+                                        const double *d_x,
+                                        int nlocal,
+                                        int umax,
+                                        int neighmask,
+                                        cudaStream_t stream)
 {
     if (nlocal <= 0)
         return;
@@ -267,8 +282,7 @@ void ai2pot_rt_pack_neighbors_launcher(int *d_bilist,
         d_x,
         nlocal,
         umax,
-        neighmask,
-        rcut2);
+        neighmask);
 }
 
 
