@@ -81,11 +81,11 @@ void rt_find_switch_func(CoordType& val,
         val = (CoordType)0.0;
         der2r = (CoordType)0.0;
     } else if (distance_ij <= rmax) {
-        val = uu2 * uu * (-(CoordType)6.0 * uu2 + (CoordType)15.0 * uu - (CoordType)10.0)
-              + (CoordType)1.0;
-        der2r = (uu2 * uu2 * (-(CoordType)30.0)
-                 + uu2 * uu * (CoordType)60.0
-                 - uu2 * (CoordType)30.0) / (rmax - rmin);
+        // Factor the quintic and its derivative to avoid cancellation
+        // near the cutoff, where both approach zero.
+        const CoordType t = (CoordType)1.0 - uu;
+        val = t * t * t * ((CoordType)1.0 + (CoordType)3.0 * uu + (CoordType)6.0 * uu2);
+        der2r = -(CoordType)30.0 * uu2 * t * t / (rmax - rmin);
     } else {
         val = (CoordType)0.0;
         der2r = (CoordType)0.0;
@@ -674,16 +674,17 @@ void find_efv_rt_kernel(
         s_type[n] = type_outer;
     }
 
-    // Each thread owns one neighbour/channel contraction. Recompute distance
-    // independently so this phase needs no additional block barrier.
+    // Both stages must use the same rounded distance at the cutoff.
+    // Recomputing it can leave a channel unwritten when FMA contraction
+    // differs between the geometry and radial loops.
+    __syncthreads();
     for (int q=tid; q<num_cached*nmus; q+=bdim) {
         const int n = q % num_cached;
         const int mu = q / num_cached;
-        const CoordType x = srcs[n][0], y = srcs[n][1], z = srcs[n][2];
-        const CoordType dist = sqrt(x*x + y*y + z*z);
+        const CoordType dist = s_dist[n];
         if (dist > rmax)
             continue;
-        const int outer = types[sfirstneigh[n]];
+        const int outer = s_type[n];
         const CoordType* coeff = coeffs + ((type_central*ntypes + outer)*nmus + mu)*cheb;
         CoordType sw, ds;
         rt_find_switch_func(sw, ds, rmax, rmin, dist);
