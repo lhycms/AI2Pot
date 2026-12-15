@@ -146,6 +146,7 @@ int PairAI2Pot::get_node_rank()
 PairAI2Pot::PairAI2Pot(LAMMPS* lmp) : Pair(lmp)
 {
     writedata = 0;
+    no_virial_fdotr_compute = 1;
 }
 
 
@@ -300,8 +301,7 @@ void PairAI2Pot::init_style() {
 
 
 void PairAI2Pot::compute(int eflag, int vflag) {
-    if (eflag || vflag)
-        ev_setup(eflag, vflag);
+    ev_init(eflag, vflag);
     if (eflag_atom)
         error->all(FLERR, "AI2Pot: per-atom energy is not supported yet");
     if (vflag_atom)
