@@ -161,7 +161,7 @@ void rt_launch_impl(
                                  * sizeof(int);
     const bool compact = std::is_same<CoordType, float>::value
                          && alpha_moments_count >= 128 && alpha_moments_count <= 1024;
-    build_schedule_rt_kernel<<<1, block_size, schedule_smem>>>(
+    mtp_schedule::build_schedule_rt_kernel<RT_POLY_DEGREE><<<1, block_size, schedule_smem>>>(
         compact,
         alpha_moments_count,
         alpha_index_basic_count,

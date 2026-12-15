@@ -192,7 +192,8 @@ void run_efv_case(int mtp_level,
                   bool with_zbl,
                   int natoms_pad_override = 0,
                   int umax_num_neigh_atoms_override = 0,
-                  int forced_num_neigh = 0)
+                  int forced_num_neigh = 0,
+                  bool reorder_basic = false)
 {
     const int batch_size = 2;
     const int natoms_pad = (natoms_pad_override > 0) ? natoms_pad_override : 5;
@@ -214,6 +215,12 @@ void run_efv_case(int mtp_level,
                                           chebyshev_size,
                                           num_neurons,
                                           forced_num_neigh);
+    if (reorder_basic) {
+        // Same shape, different polynomial coefficients for the x/y terms.
+        auto x = inputs.alpha_index_basic[1].clone();
+        inputs.alpha_index_basic[1].copy_(inputs.alpha_index_basic[2]);
+        inputs.alpha_index_basic[2].copy_(x);
+    }
     inputs.binum = inputs.binum.contiguous();
     inputs.bilist = inputs.bilist.contiguous();
     inputs.bnumneigh = inputs.bnumneigh.contiguous();
@@ -423,6 +430,17 @@ TEST(NNMtpRtTest, EFVLevel16FloatZBL)
 
 TEST(NNMtpRtTest, EFVLevel16FloatDenseNeighbors)
 {
-    // Exercises the dense-neighbor fallback (more neighbors than the shared cache).
+    // Exercise multiple tiles of the shared neighbor cache.
     run_efv_case<float>(16, 2, 8, 30, 1e-4, 1e-5, false, 80, 80, 70);
+}
+
+TEST(NNMtpRtTest, PolynomialCacheAndTail)
+{
+    // Exercise a 40-neighbor tile followed by a single neighbor.
+    run_efv_case<float>(16, 2, 8, 33, 1e-4, 1e-5, false, 48, 48, 41);
+}
+
+TEST(NNMtpRtTest, NoncanonicalBasicOrder)
+{
+    run_efv_case<float>(16, 2, 8, 33, 1e-4, 1e-5, false, 16, 16, 12, true);
 }

@@ -421,3 +421,9 @@ TEST(NepRtTest, EFVUnevenChannelsDouble)
     run_efv_case<double>(5, 4, 3, 9, 30, 3, 1e-9, 1e-11, false,
                          40, 40, 33, 3.5, 4.5);
 }
+
+TEST(NepRtTest, FirstOrderHarmonicsAndPartialNeuronTile)
+{
+    // B00 is implicit for the derivatives of the three linear harmonics.
+    run_efv_case<double>(5, 3, 1, 8, 33, 2, 1e-9, 1e-11, false);
+}

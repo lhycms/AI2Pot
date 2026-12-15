@@ -50,7 +50,6 @@ size_t rt_shared_bytes(int n_radial_basis,
                              + 1);
     size_t num_T = 2 * num_desc
                    + 2 * num_S
-                   + (size_t)nwarps * RT_CHEB_SLOTS
                    + cache_floats
                    + (size_t)nwarps
                    + 2 * (size_t)num_neurons

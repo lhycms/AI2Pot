@@ -38,19 +38,8 @@ constexpr int RT_MAX_RAD_BASIS = 20;
 constexpr int RT_MAX_ANG_BASIS = 12;
 constexpr int RT_BLOCK_SIZE = 256;
 constexpr int RT_MIN_BLOCKS = 4;
-// Cached neighbors per atom: S/D sums, Blm values, inverse powers and the
-// neighbour vector are precomputed once in shared memory. Neighbours beyond
-// this capacity fall back to the on-the-fly path.
+// Capacity per tile. Additional tiles reuse the same shared memory.
 constexpr int RT_CACHE_NEIGHBORS = 64;
-// Per-warp scratch: chebyshev values/derivatives (radial+angular) followed by
-// the per-neighbor radial/angular sums S = sum_xi coeff*A and
-// D = sum_xi coeff*dA/dr. The S/D factorization removes the mu/xi inner loops
-// from the angular forward and force phases.
-constexpr int RT_SRAD_OFF = 4 * RT_CHEB_MAX;
-constexpr int RT_DRAD_OFF = RT_SRAD_OFF + RT_MAX_RAD_BASIS;
-constexpr int RT_SANG_OFF = RT_DRAD_OFF + RT_MAX_RAD_BASIS;
-constexpr int RT_DANG_OFF = RT_SANG_OFF + RT_MAX_ANG_BASIS;
-constexpr int RT_CHEB_SLOTS = RT_DANG_OFF + RT_MAX_ANG_BASIS;
 
 // Phase-disable macros are for profiling only; keep all phases enabled by default.
 #ifndef RT_SKIP_ENERGY
@@ -96,57 +85,6 @@ void rt_nep_switch(CoordType& val,
     } else {
         val = (CoordType)0.0;
         der2r = (CoordType)0.0;
-    }
-}
-
-
-template <typename CoordType>
-static __device__ __forceinline__
-void rt_nep_rq_chebyshev(CoordType* vals,
-                         CoordType* ders2r,
-                         int chebyshev_size,
-                         CoordType rmax,
-                         CoordType distance_ij)
-{
-    // Written directly to the (shared-memory) output slots; no local arrays,
-    // which previously put ~160 B of scratch on every thread's stack.
-    CoordType ratio = distance_ij / rmax - (CoordType)1.0;
-    CoordType uu = (CoordType)2.0 * ratio * ratio - (CoordType)1.0;
-    CoordType uu_coeff = (CoordType)4.0 / rmax * ratio;
-
-    CoordType sw = (CoordType)0.0;
-    CoordType dsw = (CoordType)0.0;
-    rt_nep_switch<CoordType>(sw, dsw, rmax, distance_ij);
-    const CoordType half = (CoordType)0.5;
-    const CoordType uc_half = uu_coeff * half;
-
-    CoordType T0 = (CoordType)1.0;
-    CoordType dT0 = (CoordType)0.0;
-    if (chebyshev_size > 0) {
-        CoordType v0 = (T0 + (CoordType)1.0) * half;
-        CoordType dv0 = uc_half * dT0;
-        vals[0] = sw * v0;
-        ders2r[0] = dsw * v0 + sw * dv0;
-    }
-    if (chebyshev_size > 1) {
-        CoordType T1 = uu;
-        CoordType dT1 = (CoordType)1.0;
-        CoordType v1 = (T1 + (CoordType)1.0) * half;
-        CoordType dv1 = uc_half * dT1;
-        vals[1] = sw * v1;
-        ders2r[1] = dsw * v1 + sw * dv1;
-        for (int ii=2; ii<chebyshev_size; ii++) {
-            CoordType Tn = (CoordType)2.0 * uu * T1 - T0;
-            CoordType dTn = (CoordType)2.0 * T1 + (CoordType)2.0 * uu * dT1 - dT0;
-            CoordType vn = (Tn + (CoordType)1.0) * half;
-            CoordType dvn = uc_half * dTn;
-            vals[ii] = sw * vn;
-            ders2r[ii] = dsw * vn + sw * dvn;
-            T0 = T1;
-            dT0 = dT1;
-            T1 = Tn;
-            dT1 = dTn;
-        }
     }
 }
 
@@ -226,131 +164,46 @@ void rt_nep_blm_val(CoordType* blm_ptr,
 }
 
 
-template <typename CoordType>
-static __device__ __forceinline__
-void rt_nep_blm_der2xyz(CoordType* blm_der2xyz,
-                        int l,
-                        int mp,
-                        const CoordType* rc,
-                        CoordType distance_ij)
-{
-    switch(l) {
-        case 1:
-            switch(mp) {
-                case 0: blm_der2xyz[0] = 0.0; blm_der2xyz[1] = 0.0; blm_der2xyz[2] = 1.0; break;
-                case 1: blm_der2xyz[0] = 1.0; blm_der2xyz[1] = 0.0; blm_der2xyz[2] = 0.0; break;
-                case 2: blm_der2xyz[0] = 0.0; blm_der2xyz[1] = 1.0; blm_der2xyz[2] = 0.0; break;
-            }
-            break;
-        case 2:
-            switch(mp) {
-                case 0:
-                    blm_der2xyz[0] = -2*rc[0]; blm_der2xyz[1] = -2*rc[1];
-                    blm_der2xyz[2] = 4*rc[2];
-                    break;
-                case 1: blm_der2xyz[0] = rc[2]; blm_der2xyz[1] = 0.0; blm_der2xyz[2] = rc[0]; break;
-                case 2: blm_der2xyz[0] = 0.0; blm_der2xyz[1] = rc[2]; blm_der2xyz[2] = rc[1]; break;
-                case 3: blm_der2xyz[0] = 2*rc[0]; blm_der2xyz[1] = -2*rc[1]; blm_der2xyz[2] = 0.0; break;
-                case 4: blm_der2xyz[0] = 2*rc[1]; blm_der2xyz[1] = 2*rc[0]; blm_der2xyz[2] = 0.0; break;
-            }
-            break;
-        case 3:
-            switch(mp) {
-                case 0:
-                    blm_der2xyz[0] = -6*rc[0]*rc[2];
-                    blm_der2xyz[1] = -6*rc[1]*rc[2];
-                    blm_der2xyz[2] = 9*rc[2]*rc[2] - 3*distance_ij*distance_ij;
-                    break;
-                case 1:
-                    blm_der2xyz[0] = -2*rc[0]*rc[0] + 5*rc[2]*rc[2] - distance_ij*distance_ij;
-                    blm_der2xyz[1] = -2*rc[0]*rc[1];
-                    blm_der2xyz[2] = 8*rc[0]*rc[2];
-                    break;
-                case 2:
-                    blm_der2xyz[0] = -2*rc[0]*rc[1];
-                    blm_der2xyz[1] = -2*rc[1]*rc[1] + 5*rc[2]*rc[2] - distance_ij*distance_ij;
-                    blm_der2xyz[2] = 8*rc[1]*rc[2];
-                    break;
-                case 3:
-                    blm_der2xyz[0] = 2*rc[0]*rc[2];
-                    blm_der2xyz[1] = -2*rc[1]*rc[2];
-                    blm_der2xyz[2] = rc[0]*rc[0] - rc[1]*rc[1];
-                    break;
-                case 4:
-                    blm_der2xyz[0] = 2*rc[1]*rc[2];
-                    blm_der2xyz[1] = 2*rc[0]*rc[2];
-                    blm_der2xyz[2] = 2*rc[0]*rc[1];
-                    break;
-                case 5:
-                    blm_der2xyz[0] = 3*rc[0]*rc[0] - 3*rc[1]*rc[1];
-                    blm_der2xyz[1] = -6*rc[0]*rc[1];
-                    blm_der2xyz[2] = 0.0;
-                    break;
-                case 6:
-                    blm_der2xyz[0] = 6*rc[0]*rc[1];
-                    blm_der2xyz[1] = 3*rc[0]*rc[0] - 3*rc[1]*rc[1];
-                    blm_der2xyz[2] = 0.0;
-                    break;
-            }
-            break;
-        case 4:
-            switch(mp) {
-                case 0:
-                    blm_der2xyz[0] = -60*rc[0]*rc[2]*rc[2] + 12*distance_ij*distance_ij*rc[0];
-                    blm_der2xyz[1] = -60*rc[1]*rc[2]*rc[2] + 12*distance_ij*distance_ij*rc[1];
-                    blm_der2xyz[2] = 80*rc[2]*rc[2]*rc[2] - 48*distance_ij*distance_ij*rc[2];
-                    break;
-                case 1:
-                    blm_der2xyz[0] = -6*rc[0]*rc[0]*rc[2] + 7*rc[2]*rc[2]*rc[2]
-                                     - 3*distance_ij*distance_ij*rc[2];
-                    blm_der2xyz[1] = -6*rc[0]*rc[1]*rc[2];
-                    blm_der2xyz[2] = 15*rc[0]*rc[2]*rc[2] - 3*distance_ij*distance_ij*rc[0];
-                    break;
-                case 2:
-                    blm_der2xyz[0] = -6*rc[0]*rc[1]*rc[2];
-                    blm_der2xyz[1] = -6*rc[1]*rc[1]*rc[2] + 7*rc[2]*rc[2]*rc[2]
-                                     - 3*distance_ij*distance_ij*rc[2];
-                    blm_der2xyz[2] = 15*rc[1]*rc[2]*rc[2] - 3*distance_ij*distance_ij*rc[1];
-                    break;
-                case 3:
-                    blm_der2xyz[0] = -2*rc[0]*rc[0]*rc[0] + 2*rc[0]*rc[1]*rc[1]
-                                     + 14*rc[0]*rc[2]*rc[2] - 2*distance_ij*distance_ij*rc[0];
-                    blm_der2xyz[1] = -2*rc[0]*rc[0]*rc[1] + 2*rc[1]*rc[1]*rc[1]
-                                     - 14*rc[1]*rc[2]*rc[2] + 2*distance_ij*distance_ij*rc[1];
-                    blm_der2xyz[2] = 12*rc[2] * (rc[0]*rc[0] - rc[1]*rc[1]);
-                    break;
-                case 4:
-                    blm_der2xyz[0] = -4*rc[0]*rc[0]*rc[1] + 14*rc[1]*rc[2]*rc[2]
-                                     - 2*distance_ij*distance_ij*rc[1];
-                    blm_der2xyz[1] = -4*rc[0]*rc[1]*rc[1] + 14*rc[0]*rc[2]*rc[2]
-                                     - 2*distance_ij*distance_ij*rc[0];
-                    blm_der2xyz[2] = 24*rc[0]*rc[1]*rc[2];
-                    break;
-                case 5:
-                    blm_der2xyz[0] = 3*rc[0]*rc[0]*rc[2] - 3*rc[1]*rc[1]*rc[2];
-                    blm_der2xyz[1] = -6*rc[0]*rc[1]*rc[2];
-                    blm_der2xyz[2] = (rc[0]*rc[0] - 3*rc[1]*rc[1]) * rc[0];
-                    break;
-                case 6:
-                    blm_der2xyz[0] = 6*rc[0]*rc[1]*rc[2];
-                    blm_der2xyz[1] = 3*rc[0]*rc[0]*rc[2] - 3*rc[1]*rc[1]*rc[2];
-                    blm_der2xyz[2] = (3*rc[0]*rc[0] - rc[1]*rc[1]) * rc[1];
-                    break;
-                case 7:
-                    blm_der2xyz[0] = 4*rc[0]*rc[0]*rc[0] - 12*rc[0]*rc[1]*rc[1];
-                    blm_der2xyz[1] = 4*rc[1]*rc[1]*rc[1] - 12*rc[0]*rc[0]*rc[1];
-                    blm_der2xyz[2] = 0.0;
-                    break;
-                case 8:
-                    blm_der2xyz[0] = 12*rc[0]*rc[0]*rc[1] - 4*rc[1]*rc[1]*rc[1];
-                    blm_der2xyz[1] = 4*rc[0]*rc[0]*rc[0] - 12*rc[0]*rc[1]*rc[1];
-                    blm_der2xyz[2] = 0.0;
-                    break;
-            }
-            break;
-    }
-}
+// Spatial derivatives of degree l are linear combinations of harmonics
+// of degree l-1. Each row encodes (index, multiplier) pairs for dx, dy,
+// dz and the optional second terms of dx and dy. For l=1 use B00=1.
+// Store in device read-only memory because lanes read different rows.
+struct alignas(16) HarmonicGradient {
+    char2 x, y, z, x2, y2;
+};
 
+static __device__ const HarmonicGradient gradients[RT_NB_MAX] = {
+    {{ 0,  0}, { 0,  0}, { 0,  1}, { 0,  0}, { 0,  0}},
+    {{ 0,  1}, { 0,  0}, { 0,  0}, { 0,  0}, { 0,  0}},
+    {{ 0,  0}, { 0,  1}, { 0,  0}, { 0,  0}, { 0,  0}},
+    {{ 1, -2}, { 2, -2}, { 0,  4}, { 0,  0}, { 0,  0}},
+    {{ 0,  1}, { 0,  0}, { 1,  1}, { 0,  0}, { 0,  0}},
+    {{ 0,  0}, { 0,  1}, { 2,  1}, { 0,  0}, { 0,  0}},
+    {{ 1,  2}, { 2, -2}, { 0,  0}, { 0,  0}, { 0,  0}},
+    {{ 2,  2}, { 1,  2}, { 0,  0}, { 0,  0}, { 0,  0}},
+    {{ 4, -6}, { 5, -6}, { 3,  3}, { 0,  0}, { 0,  0}},
+    {{ 3,  2}, { 7, -1}, { 4,  8}, { 6, -1}, { 0,  0}},
+    {{ 7, -1}, { 3,  2}, { 5,  8}, { 0,  0}, { 6,  1}},
+    {{ 4,  2}, { 5, -2}, { 6,  1}, { 0,  0}, { 0,  0}},
+    {{ 5,  2}, { 4,  2}, { 7,  1}, { 0,  0}, { 0,  0}},
+    {{ 6,  3}, { 7, -3}, { 0,  0}, { 0,  0}, { 0,  0}},
+    {{ 7,  3}, { 6,  3}, { 0,  0}, { 0,  0}, { 0,  0}},
+    {{ 9,-12}, {10,-12}, { 8, 16}, { 0,  0}, { 0,  0}},
+    {{ 8,  2}, {12, -3}, { 9,  3}, {11, -3}, { 0,  0}},
+    {{12, -3}, { 8,  2}, {10,  3}, { 0,  0}, {11,  3}},
+    {{ 9,  3}, {10, -3}, {11, 12}, {13, -1}, {14, -1}},
+    {{10,  3}, { 9,  3}, {12, 12}, {14, -1}, {13,  1}},
+    {{11,  3}, {12, -3}, {13,  1}, { 0,  0}, { 0,  0}},
+    {{12,  3}, {11,  3}, {14,  1}, { 0,  0}, { 0,  0}},
+    {{13,  4}, {14, -4}, { 0,  0}, { 0,  0}, { 0,  0}},
+    {{14,  4}, {13,  4}, { 0,  0}, { 0,  0}, { 0,  0}},
+};
+
+template<class T>
+static __device__ __forceinline__ T rt_gradient_term(const T* B, char2 term, int l)
+{
+    return (l == 1 ? T(1) : B[(int)term.x]) * T(term.y);
+}
 
 // 4. tanh matching the reference NEP kernel (safe_tanh_val)
 template <typename CoordType>
@@ -596,14 +449,15 @@ void find_efv_nep_rt_kernel(
     CoordType* s_ddod = s_dod + num_desc;
     CoordType* s_mom = s_ddod + num_desc;
     CoordType* s_dmom = s_mom + num_S;
-    CoordType* s_cheb = s_dmom + num_S;
-    CoordType* s_Srad = s_cheb + nwarps * RT_CHEB_SLOTS;
+    CoordType* s_Srad = s_dmom + num_S;
     CoordType* s_Drad = s_Srad + (size_t)ncache * n_radial_basis;
     CoordType* s_Sang = s_Drad + (size_t)ncache * n_radial_basis;
     CoordType* s_Dang = s_Sang + (size_t)ncache * n_angular_basis;
     CoordType* s_B = s_Dang + (size_t)ncache * n_angular_basis;
-    CoordType* s_invpow = s_B + (size_t)ncache * nB;
-    CoordType* s_vec = s_invpow + (size_t)ncache * (l_max + 1);
+    // Borrow the unused inverse power l=0 for one padding slot per
+    // harmonic row. The odd stride avoids 8-way conflicts for l_max=4.
+    CoordType* s_invpow = s_B + (size_t)ncache * (nB+1);
+    CoordType* s_vec = s_invpow + (size_t)ncache * l_max;
     CoordType* s_dist = s_vec + (size_t)ncache * 3;
     CoordType* s_red = s_dist + ncache;
     CoordType* s_h = s_red + nwarps;
@@ -700,182 +554,112 @@ void find_efv_nep_rt_kernel(
     }
     __syncthreads();
 
-    // 6.5a. Neighbour cache build (thread per cached neighbour):
-    //       Geometry, Blm values and inverse powers precede the channel sums.
-    const int ncache_n = min(snumneigh, ncache);
-    for (int n=tid; n<ncache_n; n+=bdim) {
-        const CoordType v0 = srcs[n][0];
-        const CoordType v1 = srcs[n][1];
-        const CoordType v2 = srcs[n][2];
-        const CoordType dist = sqrt(v0*v0 + v1*v1 + v2*v2);
-        s_vec[n*3 + 0] = v0;
-        s_vec[n*3 + 1] = v1;
-        s_vec[n*3 + 2] = v2;
-        s_dist[n] = dist;
+    // 6.5. Fill a tile, then accumulate each descriptor with a single
+    // writer. Rows longer than the cache use the same parallel channels.
+    auto fill_tile = [&](int start, int ncache_n) {
+        for (int n=tid; n<ncache_n; n+=bdim) {
+            const CoordType v0 = srcs[start+n][0];
+            const CoordType v1 = srcs[start+n][1];
+            const CoordType v2 = srcs[start+n][2];
+            const CoordType dist = sqrt(v0*v0 + v1*v1 + v2*v2);
+            s_vec[n*3 + 0] = v0;
+            s_vec[n*3 + 1] = v1;
+            s_vec[n*3 + 2] = v2;
+            s_dist[n] = dist;
 
-        if ((nB > 0) && (dist <= rmax_radial) && (dist <= rmax_angular)) {
-            CoordType vec[3] = {v0, v1, v2};
-            // Resolve the polynomial switches at compile time.
-            #pragma unroll
-            for (int l=1; l<=RT_L_MAX; ++l) {
-                if (l <= l_max) {
-                    #pragma unroll
-                    for (int mp=0; mp<=2*l; ++mp) {
-                        CoordType B = 0;
-                        rt_nep_blm_val(&B, l, mp, vec, dist);
-                        s_B[n*nB + (l*l - 1) + mp] = B;
+            if ((nB > 0) && (dist <= rmax_radial) && (dist <= rmax_angular)) {
+                CoordType vec[3] = {v0, v1, v2};
+                // Resolve the polynomial switches at compile time.
+                #pragma unroll
+                for (int l=1; l<=RT_L_MAX; ++l) {
+                    if (l <= l_max) {
+                        #pragma unroll
+                        for (int mp=0; mp<=2*l; ++mp) {
+                            CoordType B = 0;
+                            rt_nep_blm_val(&B, l, mp, vec, dist);
+                            s_B[n*(nB+1) + (l*l - 1) + mp] = B;
+                        }
                     }
                 }
+                CoordType invd = (CoordType)1.0 / dist;
+                CoordType acc = invd;
+                for (int l=1; l<=l_max; l++) {
+                    s_invpow[n*l_max + l-1] = acc;
+                    acc *= invd;
+                }
+            } else {
+                for (int rem=0; rem<nB; rem++)
+                    s_B[n*(nB+1) + rem] = (CoordType)0.0;
+                for (int l=1; l<=l_max; l++)
+                    s_invpow[n*l_max + l-1] = (CoordType)0.0;
             }
-            CoordType invd = (CoordType)1.0 / dist;
-            CoordType acc = invd;
-            for (int l=1; l<=l_max; l++) {
-                s_invpow[n*(l_max+1) + l] = acc;
-                acc *= invd;
+        }
+        __syncthreads();
+
+        // Each thread accumulates one basis channel in registers. Use the same
+        // cached distance for cutoff decisions in the forward and force paths.
+        const int channels = n_radial_basis + n_angular_basis;
+        for (int k=tid; k<ncache_n*channels; k+=bdim) {
+            const int n = k / channels;
+            const int mu = k - n * channels;
+            const bool radial = mu < n_radial_basis;
+            const CoordType dist = s_dist[n];
+            CoordType sum = 0, deriv = 0;
+            if (dist <= rmax_radial && (radial || (nB && dist <= rmax_angular))) {
+                const int outer = types[sfirstneigh[start+n]];
+                const CoordType* row = coeffs + (type_central * ntypes + outer)
+                                        * type_pair_stride + mu * cheb;
+                rt_nep_sd_channel(sum, deriv, row, cheb,
+                                  radial ? rmax_radial : rmax_angular, dist);
             }
-        } else {
-            for (int rem=0; rem<nB; rem++)
-                s_B[n*nB + rem] = (CoordType)0.0;
-            for (int l=1; l<=l_max; l++)
-                s_invpow[n*(l_max+1) + l] = (CoordType)0.0;
+            if (radial) {
+                s_Srad[n*n_radial_basis + mu] = sum;
+                s_Drad[n*n_radial_basis + mu] = deriv;
+            } else {
+                const int i = n*n_angular_basis + mu - n_radial_basis;
+                s_Sang[i] = sum;
+                s_Dang[i] = deriv;
+            }
         }
-    }
-    __syncthreads();
+        __syncthreads();
+    };
 
-    // Each thread accumulates one basis channel in registers. Use the same
-    // cached distance for cutoff decisions in the forward and force paths.
-    const int channels = n_radial_basis + n_angular_basis;
-    for (int k=tid; k<ncache_n*channels; k+=bdim) {
-        const int n = k / channels;
-        const int mu = k - n * channels;
-        const bool radial = mu < n_radial_basis;
-        const CoordType dist = s_dist[n];
-        CoordType sum = 0, deriv = 0;
-        if (dist <= rmax_radial && (radial || (nB && dist <= rmax_angular))) {
-            const int outer = types[sfirstneigh[n]];
-            const CoordType* row = coeffs + (type_central * ntypes + outer)
-                                    * type_pair_stride + mu * cheb;
-            rt_nep_sd_channel(sum, deriv, row, cheb,
-                              radial ? rmax_radial : rmax_angular, dist);
-        }
-        if (radial) {
-            s_Srad[n*n_radial_basis + mu] = sum;
-            s_Drad[n*n_radial_basis + mu] = deriv;
-        } else {
-            const int i = n*n_angular_basis + mu - n_radial_basis;
-            s_Sang[i] = sum;
-            s_Dang[i] = deriv;
-        }
-    }
-    __syncthreads();
-
-    // 6.5b. Descriptor forward
+    int start = 0;
+    int ncache_n = min(snumneigh, ncache);
+    for (;;) {
+        fill_tile(start, ncache_n);
 #if !RT_SKIP_ENERGY
-    // Tail neighbours (> cache capacity) use the on-the-fly warp path.
-    for (int n=ncache_n+warp; n<snumneigh; n+=nwarps) {
-        const CoordType v0 = srcs[n][0];
-        const CoordType v1 = srcs[n][1];
-        const CoordType v2 = srcs[n][2];
-        const CoordType dist = sqrt(v0*v0 + v1*v1 + v2*v2);
-        if (dist > rmax_radial)
-            continue;
-
-        const int type_outer = types[sfirstneigh[n]];
-        const CoordType* rad_coeff = coeffs
-            + (type_central * ntypes + type_outer) * type_pair_stride;
-        const CoordType* ang_coeff = rad_coeff + n_radial_basis * cheb;
-
-        CoordType* warp_cheb = s_cheb + warp * RT_CHEB_SLOTS;
-        // All lanes must have finished reading the previous neighbor's
-        // scratch before lane 0 overwrites it.
-        __syncwarp();
-        if (lane == 0) {
-            rt_nep_rq_chebyshev<CoordType>(warp_cheb,
-                                           warp_cheb + RT_CHEB_MAX,
-                                           cheb, rmax_radial, dist);
-            rt_nep_rq_chebyshev<CoordType>(warp_cheb + 2*RT_CHEB_MAX,
-                                           warp_cheb + 3*RT_CHEB_MAX,
-                                           cheb, rmax_angular, dist);
-        }
-        __syncwarp();
-
-        // S/D sums: lanes [0, n_rad) radial, [n_rad, n_rad+n_ang) angular
-        // (n_rad + n_ang <= 32 for the supported limits).
-        if (lane < n_radial_basis) {
-            CoordType s = (CoordType)0.0;
-            CoordType d = (CoordType)0.0;
-            for (int xi=0; xi<cheb; xi++) {
-                const CoordType cf = rad_coeff[lane*cheb + xi];
-                s += cf * warp_cheb[xi];
-                d += cf * warp_cheb[RT_CHEB_MAX + xi];
+        if (ncache_n > 0) {
+            for (int mu=tid; mu<n_radial_basis; mu+=bdim) {
+                CoordType acc = (CoordType)0.0;
+                // Out-of-cutoff channels were zeroed when the cache was filled.
+                for (int n=0; n<ncache_n; n++)
+                    acc += s_Srad[n*n_radial_basis + mu];
+                s_dod[mu] += acc;
             }
-            warp_cheb[RT_SRAD_OFF + lane] = s;
-            warp_cheb[RT_DRAD_OFF + lane] = d;
-        } else if (lane < n_radial_basis + n_angular_basis) {
-            const int mu = lane - n_radial_basis;
-            CoordType s = (CoordType)0.0;
-            CoordType d = (CoordType)0.0;
-            for (int xi=0; xi<cheb; xi++) {
-                const CoordType cf = ang_coeff[mu*cheb + xi];
-                s += cf * warp_cheb[2*RT_CHEB_MAX + xi];
-                d += cf * warp_cheb[3*RT_CHEB_MAX + xi];
-            }
-            warp_cheb[RT_SANG_OFF + mu] = s;
-            warp_cheb[RT_DANG_OFF + mu] = d;
         }
-        __syncwarp();
-
-        if (lane < n_radial_basis)
-            atomicAdd(&s_dod[lane], warp_cheb[RT_SRAD_OFF + lane]);
-
-        if ((nB > 0) && (dist <= rmax_angular)) {
-            CoordType vec[3] = {v0, v1, v2};
-            const CoordType inv_dist = (CoordType)1.0 / dist;
-            for (int c=lane; c<num_S; c+=32) {
+        if ((ncache_n > 0) && (nB > 0)) {
+            for (int c=tid; c<num_S; c+=bdim) {
                 const int mu = c / nB;
                 const int rem = c - mu * nB;
                 int l;
                 int mp;
                 rt_nep_decode_lm<CoordType>(rem, l, mp);
-                CoordType B = (CoordType)0.0;
-                rt_nep_blm_val<CoordType>(&B, l, mp, vec, dist);
-                CoordType invl = (CoordType)1.0;
-                for (int t=0; t<l; t++)
-                    invl *= inv_dist;
-
-                atomicAdd(&s_mom[c], warp_cheb[RT_SANG_OFF + mu] * B * invl);
+                CoordType acc = (CoordType)0.0;
+                for (int n=0; n<ncache_n; n++)
+                    acc += s_Sang[n*n_angular_basis + mu]
+                           * s_B[n*(nB+1) + rem]
+                           * s_invpow[n*l_max + l-1];
+                s_mom[c] += acc;
             }
         }
-    }
-
-    // Cached neighbours: per-component sums over the cache (no Blm recompute,
-    // no per-component atomics contention).
-    if (ncache_n > 0) {
-        for (int mu=tid; mu<n_radial_basis; mu+=bdim) {
-            CoordType acc = (CoordType)0.0;
-            // Out-of-cutoff channels were zeroed when the cache was filled.
-            for (int n=0; n<ncache_n; n++)
-                acc += s_Srad[n*n_radial_basis + mu];
-            atomicAdd(&s_dod[mu], acc);
-        }
-    }
-    if ((ncache_n > 0) && (nB > 0)) {
-        for (int c=tid; c<num_S; c+=bdim) {
-            const int mu = c / nB;
-            const int rem = c - mu * nB;
-            int l;
-            int mp;
-            rt_nep_decode_lm<CoordType>(rem, l, mp);
-            CoordType acc = (CoordType)0.0;
-            for (int n=0; n<ncache_n; n++)
-                acc += s_Sang[n*n_angular_basis + mu]
-                       * s_B[n*nB + rem]
-                       * s_invpow[n*(l_max+1) + l];
-            atomicAdd(&s_mom[c], acc);
-        }
-    }
 #endif
-    __syncthreads();
+        __syncthreads();
+        if (start + ncache_n == snumneigh)
+            break;
+        start += ncache_n;
+        ncache_n = min(ncache, snumneigh - start);
+    }
 
     // 6.6. Angular times: descriptor q_{mu,l} = sum_mp C3B (2 - delta_mp0) S^2
 #if !RT_SKIP_ENERGY
@@ -906,25 +690,40 @@ void find_efv_nep_rt_kernel(
     __syncthreads();
 #else
     {
-        // Hidden activations: one warp per neuron, lanes over descriptors.
-        for (int p=warp; p<num_neurons; p+=nwarps) {
-            CoordType acc = (CoordType)0.0;
-            for (int k=lane; k<num_desc; k+=32)
-                acc += w0_tc[(size_t)p * num_desc + k] * (s_dod[k] / q_scaler[k]);
-            for (int offset=16; offset>0; offset>>=1)
-                acc += __shfl_down_sync(0xffffffff, acc, offset);
+        // A warp evaluates a tile of neurons, sharing the descriptor
+        // normalization. Preserve the original lane order within each dot.
+        constexpr int tile = 4;
+        for (int p=warp*tile; p<num_neurons; p+=nwarps*tile) {
+            CoordType dot[tile] = {};
+            for (int k=lane; k<num_desc; k+=32) {
+                const CoordType x = s_dod[k] / q_scaler[k];
+                #pragma unroll
+                for (int j=0; j<tile; ++j)
+                    if (p+j < num_neurons)
+                        dot[j] += w0_tc[(size_t)(p+j) * num_desc + k] * x;
+            }
+            for (int offset=16; offset>0; offset>>=1) {
+                #pragma unroll
+                for (int j=0; j<tile; ++j)
+                    dot[j] += __shfl_down_sync(0xffffffff, dot[j], offset);
+            }
             if (lane == 0) {
-                const CoordType hidden = acc + b0_tc[p];
-                const CoordType h = rt_safe_tanh<CoordType>(hidden);
-                s_h[p] = h;
-                s_act[p] = w1_tc[p] * ((CoordType)1.0 - h * h);
+                #pragma unroll
+                for (int j=0; j<tile; ++j)
+                    if (p+j < num_neurons)
+                        s_h[p+j] = dot[j] + b0_tc[p+j];
             }
         }
         __syncthreads();
 
+        // Apply tanh across neurons and publish all reverse weights at
+        // the energy reduction barrier.
         CoordType partial = (CoordType)0.0;
-        for (int p=tid; p<num_neurons; p+=bdim)
-            partial += w1_tc[p] * s_h[p];
+        for (int p=tid; p<num_neurons; p+=bdim) {
+            const CoordType h = rt_safe_tanh<CoordType>(s_h[p]);
+            s_act[p] = w1_tc[p] * ((CoordType)1.0 - h * h);
+            partial += w1_tc[p] * h;
+        }
 
         for (int offset=16; offset>0; offset>>=1)
             partial += __shfl_down_sync(0xffffffff, partial, offset);
@@ -942,6 +741,7 @@ void find_efv_nep_rt_kernel(
         // Reverse seeds: dE/ddod[k] = sum_p w1[p] (1 - h_p^2) w0[p,k] / q_k
         for (int k=tid; k<num_desc; k+=bdim) {
             CoordType acc = (CoordType)0.0;
+            #pragma unroll 4
             for (int p=0; p<num_neurons; p++)
                 acc += s_act[p] * w0_tc[(size_t)p * num_desc + k];
             s_ddod[k] = acc / q_scaler[k];
@@ -968,21 +768,21 @@ void find_efv_nep_rt_kernel(
 
     // 6.9. Forces and virial (one warp per neighbor)
 #if !RT_SKIP_FORCE
-    for (int n=warp; n<snumneigh; n+=nwarps) {
-        const CoordType v0 = srcs[n][0];
-        const CoordType v1 = srcs[n][1];
-        const CoordType v2 = srcs[n][2];
-        const CoordType dist = n < ncache_n ? s_dist[n] : sqrt(v0*v0 + v1*v1 + v2*v2);
-        if (dist > rmax_radial)
-            continue;
+    // Keep the last forward tile and rebuild only earlier ones.
+    for (;;) {
+        for (int n=warp; n<ncache_n; n+=nwarps) {
+            const CoordType v0 = s_vec[3*n];
+            const CoordType v1 = s_vec[3*n+1];
+            const CoordType v2 = s_vec[3*n+2];
+            const CoordType dist = s_dist[n];
+            if (dist > rmax_radial)
+                continue;
 
-        const CoordType inv_dist = (CoordType)1.0 / dist;
-        CoordType f0 = (CoordType)0.0;
-        CoordType f1 = (CoordType)0.0;
-        CoordType f2 = (CoordType)0.0;
+            const CoordType inv_dist = (CoordType)1.0 / dist;
+            CoordType f0 = (CoordType)0.0;
+            CoordType f1 = (CoordType)0.0;
+            CoordType f2 = (CoordType)0.0;
 
-        if (n < ncache_n) {
-            // 6.9.1. Cached neighbour: S/D, Blm and d^{-l} come from the cache.
             if (lane < n_radial_basis) {
                 const CoordType wgt = s_ddod[lane]
                                       * s_Drad[n*n_radial_basis + lane]
@@ -993,18 +793,21 @@ void find_efv_nep_rt_kernel(
             }
 
             if ((nB > 0) && (dist <= rmax_angular) && (lane < nB)) {
-                CoordType vec[3] = {v0, v1, v2};
-                int l;
-                int mp;
+                int l, mp;
                 rt_nep_decode_lm<CoordType>(lane, l, mp);
+                const CoordType* row = s_B + n*(nB+1);
+                const CoordType B = row[lane];
+                const HarmonicGradient g = gradients[lane];
+                const CoordType B_ders[3] = {
+                    rt_gradient_term(row,g.x,l) + rt_gradient_term(row,g.x2,l),
+                    rt_gradient_term(row,g.y,l) + rt_gradient_term(row,g.y2,l),
+                    rt_gradient_term(row,g.z,l)
+                };
 
-                const CoordType B = s_B[n*nB + lane];
-                CoordType B_ders[3] = {(CoordType)0.0, (CoordType)0.0, (CoordType)0.0};
-                rt_nep_blm_der2xyz<CoordType>(B_ders, l, mp, vec, dist);
-
-                const CoordType C = s_invpow[n*(l_max+1) + l];
+                const CoordType C = s_invpow[n*l_max + l-1];
                 // B, grad(B) and C are independent of the angular channel.
                 CoordType sum = 0, deriv = 0;
+                #pragma unroll 4
                 for (int mu=0; mu<n_angular_basis; mu++) {
                     const CoordType wgt = s_dmom[mu*nB + lane];
                     sum += wgt * s_Sang[n*n_angular_basis + mu];
@@ -1017,115 +820,41 @@ void find_efv_nep_rt_kernel(
                 f1 += v1 * along + scale * B_ders[1];
                 f2 += v2 * along + scale * B_ders[2];
             }
-        } else {
-            // 6.9.2. Tail neighbour: on-the-fly warp path.
-            const int type_outer = types[sfirstneigh[n]];
-            const CoordType* rad_coeff = coeffs
-                + (type_central * ntypes + type_outer) * type_pair_stride;
-            const CoordType* ang_coeff = rad_coeff + n_radial_basis * cheb;
 
-            CoordType* warp_cheb = s_cheb + warp * RT_CHEB_SLOTS;
-            __syncwarp();
+            for (int offset=16; offset>0; offset>>=1) {
+                f0 += __shfl_down_sync(0xffffffff, f0, offset);
+                f1 += __shfl_down_sync(0xffffffff, f1, offset);
+                f2 += __shfl_down_sync(0xffffffff, f2, offset);
+            }
+
             if (lane == 0) {
-                rt_nep_rq_chebyshev<CoordType>(warp_cheb,
-                                               warp_cheb + RT_CHEB_MAX,
-                                               cheb, rmax_radial, dist);
-                rt_nep_rq_chebyshev<CoordType>(warp_cheb + 2*RT_CHEB_MAX,
-                                               warp_cheb + 3*RT_CHEB_MAX,
-                                               cheb, rmax_angular, dist);
-            }
-            __syncwarp();
+                const int neigh_idx = sfirstneigh[start+n];
+                atomicAdd(&s_fcenter[0], f0);
+                atomicAdd(&s_fcenter[1], f1);
+                atomicAdd(&s_fcenter[2], f2);
+                atomicAdd(&force[neigh_idx][0], -f0);
+                atomicAdd(&force[neigh_idx][1], -f1);
+                atomicAdd(&force[neigh_idx][2], -f2);
 
-            if (lane < n_radial_basis) {
-                CoordType s = (CoordType)0.0;
-                CoordType d = (CoordType)0.0;
-                for (int xi=0; xi<cheb; xi++) {
-                    const CoordType cf = rad_coeff[lane*cheb + xi];
-                    s += cf * warp_cheb[xi];
-                    d += cf * warp_cheb[RT_CHEB_MAX + xi];
-                }
-                warp_cheb[RT_SRAD_OFF + lane] = s;
-                warp_cheb[RT_DRAD_OFF + lane] = d;
-            } else if (lane < n_radial_basis + n_angular_basis) {
-                const int mu = lane - n_radial_basis;
-                CoordType s = (CoordType)0.0;
-                CoordType d = (CoordType)0.0;
-                for (int xi=0; xi<cheb; xi++) {
-                    const CoordType cf = ang_coeff[mu*cheb + xi];
-                    s += cf * warp_cheb[2*RT_CHEB_MAX + xi];
-                    d += cf * warp_cheb[3*RT_CHEB_MAX + xi];
-                }
-                warp_cheb[RT_SANG_OFF + mu] = s;
-                warp_cheb[RT_DANG_OFF + mu] = d;
-            }
-            __syncwarp();
-
-            if (lane < n_radial_basis) {
-                const CoordType wgt = s_ddod[lane]
-                                      * warp_cheb[RT_DRAD_OFF + lane]
-                                      * inv_dist;
-                f0 += wgt * v0;
-                f1 += wgt * v1;
-                f2 += wgt * v2;
-            }
-
-            if ((nB > 0) && (dist <= rmax_angular) && (lane < nB)) {
-                CoordType vec[3] = {v0, v1, v2};
-                int l;
-                int mp;
-                rt_nep_decode_lm<CoordType>(lane, l, mp);
-
-                CoordType B = (CoordType)0.0;
-                CoordType B_ders[3] = {(CoordType)0.0, (CoordType)0.0, (CoordType)0.0};
-                rt_nep_blm_val<CoordType>(&B, l, mp, vec, dist);
-                rt_nep_blm_der2xyz<CoordType>(B_ders, l, mp, vec, dist);
-
-                CoordType invl = (CoordType)1.0;
-                for (int t=0; t<l; t++)
-                    invl *= inv_dist;
-                const CoordType C = invl;
-                const CoordType C_ders0 = -(CoordType)l * invl * inv_dist * inv_dist * v0;
-                const CoordType C_ders1 = -(CoordType)l * invl * inv_dist * inv_dist * v1;
-                const CoordType C_ders2 = -(CoordType)l * invl * inv_dist * inv_dist * v2;
-
-                for (int mu=0; mu<n_angular_basis; mu++) {
-                    const CoordType wgt = s_dmom[mu*nB + lane];
-                    const CoordType s_mu = warp_cheb[RT_SANG_OFF + mu];
-                    const CoordType d_mu = warp_cheb[RT_DANG_OFF + mu] * inv_dist;
-                    f0 += wgt * (v0 * d_mu * B * C + s_mu * (B_ders[0]*C + B*C_ders0));
-                    f1 += wgt * (v1 * d_mu * B * C + s_mu * (B_ders[1]*C + B*C_ders1));
-                    f2 += wgt * (v2 * d_mu * B * C + s_mu * (B_ders[2]*C + B*C_ders2));
+                if (WITH_VIRIAL) {
+                    atomicAdd(&s_virial[0], -f0 * v0);
+                    atomicAdd(&s_virial[1], -f0 * v1);
+                    atomicAdd(&s_virial[2], -f0 * v2);
+                    atomicAdd(&s_virial[3], -f1 * v0);
+                    atomicAdd(&s_virial[4], -f1 * v1);
+                    atomicAdd(&s_virial[5], -f1 * v2);
+                    atomicAdd(&s_virial[6], -f2 * v0);
+                    atomicAdd(&s_virial[7], -f2 * v1);
+                    atomicAdd(&s_virial[8], -f2 * v2);
                 }
             }
         }
-
-        for (int offset=16; offset>0; offset>>=1) {
-            f0 += __shfl_down_sync(0xffffffff, f0, offset);
-            f1 += __shfl_down_sync(0xffffffff, f1, offset);
-            f2 += __shfl_down_sync(0xffffffff, f2, offset);
-        }
-
-        if (lane == 0) {
-            const int neigh_idx = sfirstneigh[n];
-            atomicAdd(&s_fcenter[0], f0);
-            atomicAdd(&s_fcenter[1], f1);
-            atomicAdd(&s_fcenter[2], f2);
-            atomicAdd(&force[neigh_idx][0], -f0);
-            atomicAdd(&force[neigh_idx][1], -f1);
-            atomicAdd(&force[neigh_idx][2], -f2);
-
-            if (WITH_VIRIAL) {
-                atomicAdd(&s_virial[0], -f0 * v0);
-                atomicAdd(&s_virial[1], -f0 * v1);
-                atomicAdd(&s_virial[2], -f0 * v2);
-                atomicAdd(&s_virial[3], -f1 * v0);
-                atomicAdd(&s_virial[4], -f1 * v1);
-                atomicAdd(&s_virial[5], -f1 * v2);
-                atomicAdd(&s_virial[6], -f2 * v0);
-                atomicAdd(&s_virial[7], -f2 * v1);
-                atomicAdd(&s_virial[8], -f2 * v2);
-            }
-        }
+        if (start == 0)
+            break;
+        __syncthreads();
+        start -= ncache;
+        ncache_n = ncache;
+        fill_tile(start, ncache_n);
     }
 #endif
 
