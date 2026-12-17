@@ -130,9 +130,9 @@ class MlffDatasetShifter(object):
         energy_mtx: np.ndarray = np.zeros((self.nframes, 1))
 
         for tmp_frame_idx in range(self.nframes):
-            batch = self.extxyz_dataset
-            types: np.ndarray = batch[tmp_frame_idx][5].numpy()
-            energy = batch[tmp_frame_idx][7].item()
+            sample = self.extxyz_dataset[tmp_frame_idx]
+            types: np.ndarray = sample[5].cpu().numpy()
+            energy = sample[7].item()
             for tmp_type_idx in range(self.ntypes):
                 coeff_mtx[tmp_frame_idx][tmp_type_idx] = np.count_nonzero(types == tmp_type_idx)
             energy_mtx[tmp_frame_idx][0] = energy

@@ -17,13 +17,14 @@
 # License along with AI2Pot. If not, see <https://www.gnu.org/licenses/>.
 
 
+from pathlib import Path
 from typing import List, Union, Optional
 import torch
 from torch.utils.data import DataLoader
 from lightning import LightningDataModule
 from ase import Atoms
 
-from ai2pot.data.mlffdataset import (ExtxyzDataset)
+from ai2pot.data.mlffdataset import ExtxyzDataset, ExtxyzUsettDataset
 
 
 class ExtxyzDataModule(LightningDataModule):
@@ -123,5 +124,64 @@ class ExtxyzDataModule(LightningDataModule):
         return DataLoader(dataset=self.predictset_dataset,
                           batch_size=self.batch_size,
                           shuffle=False)
-    
 
+
+class ExtxyzUsettDataModule(ExtxyzDataModule):
+    """Opt-in CUDA data cache for static extxyz files.
+
+    setup() runs in each Lightning process on its assigned GPU. Identical
+    split paths share a single dataset, including across repeated setup calls.
+    Recreate the module if the input files or preprocessing settings change.
+    """
+
+    def __init__(self,
+                 trainset_path: Optional[str] = None,
+                 validset_path: Optional[str] = None,
+                 testset_path: Optional[str] = None,
+                 predict_path: Optional[str] = None,
+                 batch_size: int = 1,
+                 rcut: float = 6.0,
+                 umax_num_neigh_atoms: int = 200,
+                 pbc_xyz: Optional[List[bool]] = None,
+                 sort: bool = True,
+                 torch_float_dtype: torch.dtype = torch.float32,
+                 has_virial: bool = False,
+                 type_map: Optional[List[int]] = None,
+                 *,
+                 device: Optional[Union[str, torch.device]] = None):
+        super().__init__(trainset_path, validset_path, testset_path, predict_path,
+                         batch_size, rcut, umax_num_neigh_atoms,
+                         list(pbc_xyz) if pbc_xyz is not None else [True] * 3,
+                         sort, torch_float_dtype, has_virial, type_map)
+        self._device = torch.device(device) if device is not None else None
+        self._datasets = {}
+
+    def setup(self, stage: Optional[str] = None):
+        device = self._device
+        if device is None:
+            device = self.trainer.strategy.root_device if self.trainer else torch.device("cuda")
+        if device.type == "cuda" and device.index is None and torch.cuda.is_available():
+            device = torch.device("cuda", torch.cuda.current_device())
+
+        def dataset(path):
+            key = (Path(path).resolve(), device)
+            if key not in self._datasets:
+                self._datasets[key] = ExtxyzUsettDataset(
+                    filename=path, rcut=self.rcut, umax_num_neigh_atoms=self.umax_num_neigh_atoms,
+                    pbc_xyz=self.pbc_xyz, sort=self.sort, torch_float_dtype=self.torch_float_dtype,
+                    has_virial=self.has_virial, type_map=self.type_map, device=device)
+            return self._datasets[key]
+
+        if stage in (None, "fit") and self.trainset_path is not None:
+            self.trainset_dataset = dataset(self.trainset_path)
+        if stage in (None, "fit", "validate") and self.validset_path is not None:
+            self.validset_dataset = dataset(self.validset_path)
+        if stage in (None, "test") and self.testset_path is not None:
+            self.testset_dataset = dataset(self.testset_path)
+        if stage in (None, "predict") and self.predict_path is not None:
+            self.predictset_dataset = dataset(self.predict_path)
+
+    def val_dataloader(self):
+        if self.validset_path is None:
+            return []
+        return super().val_dataloader()

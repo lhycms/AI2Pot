@@ -17,8 +17,5 @@
 # License along with AI2Pot. If not, see <https://www.gnu.org/licenses/>.
 
 
-from ai2pot.data.mlffdataset import (
-    ExtxyzDataset)
-from ai2pot.data.mlffdatamodule import (
-    ExtxyzDataModule
-)
+from ai2pot.data.mlffdataset import ExtxyzDataset, ExtxyzUsettDataset
+from ai2pot.data.mlffdatamodule import ExtxyzDataModule, ExtxyzUsettDataModule
