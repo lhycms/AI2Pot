@@ -5,6 +5,7 @@
 #include <c10/cuda/CUDAException.h>
 #include <torch/library.h>
 #include "backward.cuh"
+#include "../training_tt/residuals.cuh"
 
 namespace ai2pot::mtpr_tt {
 using at::Tensor;
@@ -91,57 +92,6 @@ struct Inputs {
     }
 };
 
-// Convert predictions in place to loss derivatives. RMSE is over
-// structures for E/N and V/N, over all real components for F.
-template<class T>
-__global__ void residuals(Batch<T> batch, T we, T wf, T wv,
-                          const T* et, const T* ft, const T* vt,
-                          T* e, T* f, T* v, T* loss, T* stats)
-{
-    const int b = blockIdx.x, tid = threadIdx.x, n = batch.counts[b];
-    __shared__ T sum[256];
-    T fs = 0;
-    for (int i = tid; i < n; i += blockDim.x) {
-        const int idx = b*batch.atoms + batch.ilist[b*batch.atoms+i];
-        for (int a = 3*idx; a < 3*idx+3; ++a) {
-            const T d = f[a] - ft[a];
-            fs += d*d;
-            f[a] = (2*wf / (3*T(n))) * d;
-        }
-    }
-    sum[tid] = fs;
-    __syncthreads();
-    for (int step = blockDim.x/2; step; step /= 2) {
-        if (tid < step) sum[tid] += sum[tid+step];
-        __syncthreads();
-    }
-    if (tid == 0) {
-        const T de = (e[b] - et[b]) / n;
-        e[b] = 2*we*de / n;
-        T vs = 0;
-        if (v) {
-            for (int a = b*9; a < b*9+9; ++a) {
-                const T dv = (v[a] - vt[a]) / n;
-                vs += dv*dv;
-                v[a] = 2*wv*dv / (9*T(n));
-            }
-        }
-        loss[b] = we*de*de + wf*sum[0]/(3*T(n)) + wv*vs/9;
-        atomicAdd(stats, de*de);
-        atomicAdd(stats+1, sum[0]);
-        atomicAdd(stats+2, vs);
-        atomicAdd(stats+3, T(n));
-    }
-}
-
-template<class T>
-__global__ void rmse(T* stats, int frames)
-{
-    stats[0] = sqrt(stats[0] / frames);
-    stats[1] = sqrt(stats[1] / (3*stats[3]));
-    stats[2] = sqrt(stats[2] / (9*T(frames)));
-}
-
 template<class Head>
 Results forward(TensorList x, int64_t moments, int64_t channels, int64_t cheb,
                 double scale, double rmax, double rmin,
@@ -173,12 +123,12 @@ Results forward(TensorList x, int64_t moments, int64_t channels, int64_t cheb,
         };
         if (virial) launch(std::true_type{});
         else launch(std::false_type{});
-        residuals<T><<<in.frames, 256, 0, stream>>>(
+        training_tt::residuals<T><<<in.frames, 256, 0, stream>>>(
             in.batch<T>(), T(we), T(wf), T(wv), targets[0].data_ptr<T>(), targets[1].data_ptr<T>(),
             virial ? targets[2].data_ptr<T>() : nullptr, e.data_ptr<T>(), f.data_ptr<T>(),
             virial ? v.data_ptr<T>() : nullptr, loss.data_ptr<T>(), stats.data_ptr<T>());
         C10_CUDA_KERNEL_LAUNCH_CHECK();
-        rmse<T><<<1, 1, 0, stream>>>(stats.data_ptr<T>(), in.frames);
+        training_tt::rmse<T><<<1, 1, 0, stream>>>(stats.data_ptr<T>(), in.frames);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     });
     return {loss, stats, e, f, v, schedule};

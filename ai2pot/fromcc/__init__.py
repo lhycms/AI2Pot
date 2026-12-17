@@ -236,6 +236,16 @@ else:
     nnmtp_tt = None
 
 
+nep_tt_lib_dir = (os.path.join(ai2pot_lib_dir, "descriptor", "nep_tt")
+                   if os.getenv("AI2POT_PATH") else ai2pot_lib_dir)
+nep_tt_path = os.path.join(nep_tt_lib_dir, "libnep_tt_bind_cuda.so")
+if not IS_DARWIN and torch.cuda.is_available() and os.path.exists(nep_tt_path):
+    torch.ops.load_library(nep_tt_path)
+    nep_tt = torch.ops.nep_tt
+else:
+    nep_tt = None
+
+
 # 6. nnmtp_rt (optional, CUDA-only)
 nnmtp_rt_lib_dir:str = os.path.join(ai2pot_lib_dir, "descriptor", "nnmtp_rt") if os.getenv("AI2POT_PATH") else ai2pot_lib_dir
 nnmtp_rt_bind_cuda_so_path: str = os.path.join(nnmtp_rt_lib_dir, "libnnmtp_rt_bind_cuda.so")

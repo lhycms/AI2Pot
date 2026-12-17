@@ -478,7 +478,8 @@ class LitNep(LitPotentialBase):
             v_wgt_start: float = 0.1,
             v_wgt_end: float = 0.1,
             max_clip_norm: float = 10.0,
-            weight_decay: float = 0.0):
+            weight_decay: float = 0.0,
+            use_tt: bool = False):
         super().__init__(
             type_map=type_map,
             umax_num_neigh_atoms=umax_num_neigh_atoms,
@@ -512,7 +513,8 @@ class LitNep(LitPotentialBase):
             zbl_rmax=zbl_rmax,
             zbl_typewise_factor=zbl_typewise_factor,
             zbl_cks_list=zbl_cks_list,
-            zbl_dks_list=zbl_dks_list)
+            zbl_dks_list=zbl_dks_list,
+            use_tt=use_tt)
         
         self.register_buffer("conv_energy_tensor", self.model.conv_energy_tensor)
         self.register_buffer("conv_length_tensor", self.model.conv_length_tensor)
