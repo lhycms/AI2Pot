@@ -22,6 +22,7 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from ._training_tt import training_loss_tt
 from ai2pot.fromcc import (mtpParamOp,
                            mtpr_tt,
                            linearMtpToLossOp,
@@ -31,26 +32,6 @@ from ai2pot.fromcc import (mtpParamOp,
                            linearMtpToEsitesJacobianOp,
                            linearMtpToEFVOpRt,
                            linearMtpToEFOpRt)
-
-
-class _MtpTrainingLoss(torch.autograd.Function):
-    """Differentiate the per-structure loss. RMSE outputs are diagnostics."""
-
-    @staticmethod
-    def forward(ctx, coeffs, linear, bias, tensors, config, zbl, weights, targets):
-        inputs = (coeffs, linear, bias, *tensors)
-        loss, stats, *saved = mtpr_tt.loss_forward(inputs, *config, *zbl, *weights, targets)
-        ctx.config = config
-        ctx.save_for_backward(*inputs, *saved)
-        return loss, stats
-
-    @staticmethod
-    @torch.autograd.function.once_differentiable
-    def backward(ctx, grad_loss, grad_stats):
-        *inputs, de, df, dv, schedule = ctx.saved_tensors
-        grads = mtpr_tt.loss_backward(inputs, *ctx.config, de, df, dv, schedule,
-                                      grad_loss.contiguous())
-        return (*grads, None, None, None, None, None)
 
 
 class LinearMtp(nn.Module):
@@ -369,7 +350,8 @@ class LinearMtp(nn.Module):
                         btypes_tensor: torch.Tensor,
                         bnghost_tensor: torch.Tensor):
         """CUDA training loss with the same inputs and outputs as predict_loss."""
-        return self._loss_tt(
+        return training_loss_tt(
+            self, mtpr_tt, self.scaling, (self.linear_coeffs_tensor,),
             e_weight, f_weight, v_weight, betot_dft_tensor, bforce_dft_tensor,
             bvirial_dft_tensor, binum_tensor, bilist_tensor, bnumneigh_tensor,
             bfirstneigh_tensor, brcs_tensor, btypes_tensor, bnghost_tensor)
@@ -388,47 +370,11 @@ class LinearMtp(nn.Module):
                            btypes_tensor: torch.Tensor,
                            bnghost_tensor: torch.Tensor):
         """CUDA training loss with the same inputs and outputs as predict_ef_loss."""
-        return self._loss_tt(
+        return training_loss_tt(
+            self, mtpr_tt, self.scaling, (self.linear_coeffs_tensor,),
             e_weight, f_weight, 0.0, betot_dft_tensor, bforce_dft_tensor,
             None, binum_tensor, bilist_tensor, bnumneigh_tensor,
             bfirstneigh_tensor, brcs_tensor, btypes_tensor, bnghost_tensor)
-
-    @torch.jit.ignore
-    def _loss_tt(self, ew, fw, vw, energy, force, virial, counts, ilist, degree,
-                 neighbors, rcs, types, nghost):
-        if mtpr_tt is None or not rcs.is_cuda:
-            raise RuntimeError("MTP training with use_tt=True requires CUDA and libmtpr_tt_bind_cuda")
-        if nghost.any().item():
-            raise ValueError("MTP training requires local atoms only (nghost=0)")
-        if self.zbl_rmax > 0 and self.zbl_typewise_factor != 0:
-            if ((self.type_map_tensor < 1) | (self.type_map_tensor > 94)).any().item():
-                raise ValueError("Typewise ZBL requires atomic numbers in [1, 94]")
-
-        ce = self.conv_energy_tensor.item()
-        cl = self.conv_length_tensor.item()
-        cf = ce / cl
-
-        def scaled(tensor, factor):
-            return tensor.contiguous() if factor == 1.0 else (tensor * factor).contiguous()
-
-        targets = [scaled(energy, ce), scaled(force, cf)]
-        if virial is not None:
-            targets.append(scaled(virial, ce))
-        tensors = (self.q_scaler_tensor, self.alpha_index_basic_tensor,
-                   self.alpha_index_times_tensor, self.alpha_moment_mapping_tensor,
-                   counts.contiguous(), ilist.contiguous(), degree.contiguous(),
-                   neighbors.contiguous(), scaled(rcs, cl), types.contiguous(), self.type_map_tensor)
-        config = (self.alpha_moments_count, self.nmus, self.chebyshev_size, self.scaling,
-                  self.rmax * cl, self.rmin * cl)
-        zbl = (self.zbl_rmax * cl, self.zbl_typewise_factor * cl,
-               scaled(scaled(self.zbl_cks_tensor, cl), ce), self.zbl_dks_tensor / cl)
-        loss, stats = _MtpTrainingLoss.apply(
-            self.coeffs_tensor, self.linear_coeffs_tensor, scaled(self.type_bias_tensor, ce),
-            tensors, config, zbl, (ew, fw, vw), targets)
-        result = (loss, stats[:1] / ce, stats[1:2] / cf)
-        if virial is not None:
-            return (*result, stats[2:3] / ce)
-        return result
 
     @torch.jit.export
     def predict_efv(self,

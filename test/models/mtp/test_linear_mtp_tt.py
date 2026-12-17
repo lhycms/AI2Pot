@@ -5,6 +5,7 @@ import argparse
 import torch
 
 from ai2pot.models.mtp.linear_mtp import LinearMtp
+from ai2pot.models.mtp.nn_mtp import NNMtp
 
 
 def example(dtype):
@@ -26,16 +27,20 @@ def example(dtype):
     return [x.cuda() for x in labels], [x.cuda() for x in tensors]
 
 
-def compare(level, cheb, dtype, virial):
+def compare(level, cheb, dtype, virial, model_cls):
     torch.manual_seed(123 + level)
-    m = LinearMtp([3, 8], mtp_level=level, chebyshev_size=cheb, fit_virial=virial,
-                  rmin=1., zbl_rmax=2., zbl_typewise_factor=0.).to("cuda", dtype)
+    opts = {}
+    if model_cls is NNMtp:
+        opts["num_neurons"] = {2: 1, 12: 7, 16: 33, 20: 120}.get(level, 30)
+    m = model_cls([3, 8], mtp_level=level, chebyshev_size=cheb, fit_virial=virial,
+                  **opts, rmin=1., zbl_rmax=2., zbl_typewise_factor=0.).to("cuda", dtype)
     with torch.no_grad():
         m.coeffs_tensor.mul_(0.04)
         m.q_scaler_tensor.uniform_(0.75, 1.5)
         m.conv_energy_tensor.fill_(1.3)
         m.conv_length_tensor.fill_(0.8)
-        m.scaling = 0.9
+        if model_cls is LinearMtp:
+            m.scaling = 0.9
     labels, batch = example(dtype)
     args = ((0.3, 2., 0.4, *labels) if virial else (0.3, 2., *labels[:2])) + tuple(batch)
     upstream = torch.tensor([0.7, -0.2], device="cuda", dtype=dtype)
@@ -57,7 +62,8 @@ def compare(level, cheb, dtype, virial):
     m.use_tt = False
     ref = evaluate()
     m.use_tt = True
-    assert len(ref) == len(got) == (7 if virial else 6)
+    groups = 5 if model_cls is NNMtp else 3
+    assert len(ref) == len(got) == groups + (4 if virial else 3)
     tol = 2e-10 if dtype == torch.float64 else 1e-4
     errors = []
     for old, new in zip(ref, got):
@@ -65,11 +71,11 @@ def compare(level, cheb, dtype, virial):
         torch.testing.assert_close(old, new, atol=tol, rtol=tol)
     print(level, cheb, dtype, virial, errors, flush=True)
     if level == 16 and virial and dtype == torch.float64:
-        # Independent directional finite difference on all three parameter groups.
+        # Independent directional finite difference on all parameter groups.
         with torch.no_grad():
             direction = [torch.randn_like(x) for x in m.parameters()]
             direction = [x / x.norm() for x in direction]
-            analytic = sum((x*y).sum() for x, y in zip(got[-3:], direction))
+            analytic = sum((x*y).sum() for x, y in zip(got[-groups:], direction))
             eps = 1e-5
             def shift(amount):
                 for p, d in zip(m.parameters(), direction):
@@ -84,14 +90,14 @@ def compare(level, cheb, dtype, virial):
             torch.testing.assert_close(analytic, numeric, rtol=1e-6, atol=1e-7)
 
 
-def run_suite(max_level=None):
+def run_suite(max_level=None, model_cls=LinearMtp):
     cases = {2: 4, 12: 6, 16: 8, 18: 8, 20: 10}
     if max_level is not None:
         if max_level < max(cases):
             # Do not call the reference kernel with a model above its
             # compiled array bounds. TT must reject it before launch.
             labels, batch = example(torch.float32)
-            too_large = LinearMtp([3, 8], mtp_level=max_level + 2, use_tt=True).cuda()
+            too_large = model_cls([3, 8], mtp_level=max_level + 2, use_tt=True).cuda()
             try:
                 too_large(1., 1., *labels[:2], *batch)
             except RuntimeError as exc:
@@ -104,8 +110,8 @@ def run_suite(max_level=None):
     for dtype in (torch.float64, torch.float32):
         for level, cheb in cases.items():
             for virial in (False, True):
-                compare(level, cheb, dtype, virial)
-    m = LinearMtp([3, 8], mtp_level=max(cases), use_tt=True)
+                compare(level, cheb, dtype, virial, model_cls)
+    m = model_cls([3, 8], mtp_level=max(cases), use_tt=True)
     assert torch.jit.script(m).predict_ef is not None
     try:
         m(*([torch.empty(0)]*11))
@@ -119,7 +125,13 @@ def test_linear_mtp_tt():
     run_suite()
 
 
+def test_nnmtp_tt():
+    run_suite(model_cls=NNMtp)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument("--max-mtp-level", type=int)
-    run_suite(parser.parse_args().max_mtp_level)
+    parser.add_argument("--nnmtp", action="store_true")
+    args = parser.parse_args()
+    run_suite(args.max_mtp_level, NNMtp if args.nnmtp else LinearMtp)

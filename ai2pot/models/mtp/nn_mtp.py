@@ -22,8 +22,10 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from ._training_tt import training_loss_tt
 from ai2pot.fromcc import (
     mtpParamOp,
+    nnmtp_tt,
     nnMtpToLossOp,
     nnMtpToEFLossOp,
     nnMtpToDescriptorsOp,
@@ -32,6 +34,10 @@ from ai2pot.fromcc import (
 
 
 class NNMtp(nn.Module):
+    """Use use_tt=True to select the CUDA loss in forward during training.
+    Explicit predict_* methods always select the requested implementation.
+    """
+
     def __init__(self,
                  type_map: List[int],
                  umax_num_neigh_atoms: int = 200,
@@ -44,7 +50,8 @@ class NNMtp(nn.Module):
                  zbl_rmax: float = 0.0,
                  zbl_typewise_factor: float = 0.7,
                  zbl_cks_list: Optional[List[float]] = None,
-                 zbl_dks_list: Optional[List[float]] = None):
+                 zbl_dks_list: Optional[List[float]] = None,
+                 use_tt: bool = False):
         super(NNMtp, self).__init__()
         assert(mtp_level <= 20)
 
@@ -59,6 +66,7 @@ class NNMtp(nn.Module):
         self.rmin: float = rmin
         self.umax_num_neigh_atoms: int = umax_num_neigh_atoms
         self.fit_virial: bool = fit_virial
+        self.use_tt = use_tt
         self.zbl_rmax: float = zbl_rmax
         self.zbl_typewise_factor: float = zbl_typewise_factor
         self._init_zbl_params(zbl_cks_list=zbl_cks_list,
@@ -143,11 +151,10 @@ class NNMtp(nn.Module):
     @torch.jit.ignore
     def forward(self, *args, **kwargs):
         if self.fit_virial:
-            bmse_tensor = self.predict_loss(*args, **kwargs)
+            predict = self.predict_loss_tt if self.use_tt else self.predict_loss
         else:
-            bmse_tensor = self.predict_ef_loss(*args, **kwargs)
-        return bmse_tensor
-    
+            predict = self.predict_ef_loss_tt if self.use_tt else self.predict_ef_loss
+        return predict(*args, **kwargs)
 
     @torch.jit.ignore
     def predict_loss(self,
@@ -304,6 +311,48 @@ class NNMtp(nn.Module):
         
         return bmse_tensor, e_rmse_tensor, f_rmse_tensor
     
+
+    @torch.jit.ignore
+    def predict_loss_tt(self,
+                        e_weight: float,
+                        f_weight: float,
+                        v_weight: float,
+                        betot_dft_tensor: torch.Tensor,
+                        bforce_dft_tensor: torch.Tensor,
+                        bvirial_dft_tensor: torch.Tensor,
+                        binum_tensor: torch.Tensor,
+                        bilist_tensor: torch.Tensor,
+                        bnumneigh_tensor: torch.Tensor,
+                        bfirstneigh_tensor: torch.Tensor,
+                        brcs_tensor: torch.Tensor,
+                        btypes_tensor: torch.Tensor,
+                        bnghost_tensor: torch.Tensor):
+        """CUDA training loss with the same inputs and outputs as predict_loss."""
+        return training_loss_tt(
+            self, nnmtp_tt, 1.0, (self.w0_tensor, self.b0_tensor, self.w1_tensor),
+            e_weight, f_weight, v_weight, betot_dft_tensor, bforce_dft_tensor,
+            bvirial_dft_tensor, binum_tensor, bilist_tensor, bnumneigh_tensor,
+            bfirstneigh_tensor, brcs_tensor, btypes_tensor, bnghost_tensor)
+
+    @torch.jit.ignore
+    def predict_ef_loss_tt(self,
+                           e_weight: float,
+                           f_weight: float,
+                           betot_dft_tensor: torch.Tensor,
+                           bforce_dft_tensor: torch.Tensor,
+                           binum_tensor: torch.Tensor,
+                           bilist_tensor: torch.Tensor,
+                           bnumneigh_tensor: torch.Tensor,
+                           bfirstneigh_tensor: torch.Tensor,
+                           brcs_tensor: torch.Tensor,
+                           btypes_tensor: torch.Tensor,
+                           bnghost_tensor: torch.Tensor):
+        """CUDA training loss with the same inputs and outputs as predict_ef_loss."""
+        return training_loss_tt(
+            self, nnmtp_tt, 1.0, (self.w0_tensor, self.b0_tensor, self.w1_tensor),
+            e_weight, f_weight, 0.0, betot_dft_tensor, bforce_dft_tensor,
+            None, binum_tensor, bilist_tensor, bnumneigh_tensor,
+            bfirstneigh_tensor, brcs_tensor, btypes_tensor, bnghost_tensor)
 
     @torch.jit.export
     def predict_efv(self,

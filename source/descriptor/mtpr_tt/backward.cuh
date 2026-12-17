@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 #pragma once
 
-#include "../mtpr/gpu/include/mtp_utilities.cuh"
 #include "../mtpr_rt/include/linearMtpRt_kernels.cuh"
 
 #ifndef MAX_ALPHA_MOMENTS_COUNT
-#error "Unsupported MAX_MTP_LEVEL: no MTP capacity is defined in mtp_utilities.cuh"
+#error "Unsupported MAX_MTP_LEVEL: no MTP capacity is defined"
 #endif
 
 namespace ai2pot::mtpr_tt {
@@ -15,7 +14,7 @@ namespace ai2pot::mtpr_tt {
 // minus (dL/dV) rij. Thus only one tangent per moment is needed.
 template<class T>
 struct Model {
-    const T *coeff, *linear, *q;
+    const T *coeff, *weights, *q;
     const int *mapping;
     const int (*basic)[4], (*products)[4];
     int moments, bases, edges, descriptors, channels, cheb, types;
@@ -130,10 +129,10 @@ __host__ __device__ size_t shared_bytes(int moments, int channels, int cheb)
     return sizeof(T) * (4*moments + Stride*(6*K + 2*cheb + 2*channels));
 }
 
-template<class T, int Cheb>
+template<class T, int Cheb, class Seed>
 __global__ void loss_backward(Model<T> model, Batch<T> batch, const int* schedule,
                               const T* de, const T* df, const T* dv,
-                              T* dc, T* dl, T* db)
+                              T* dc, Seed seed, T* db)
 {
     const int frame = blockIdx.y, tid = threadIdx.x;
     if (blockIdx.x >= batch.counts[frame]) return;
@@ -226,12 +225,7 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch, const int* schedul
     }
 
     products<false>(model, schedule, m, t, g, h);
-    for (int s = tid; s < model.descriptors; s += blockDim.x) {
-        const int q = model.mapping[s];
-        g[q] = model.linear[s] / model.q[s];
-        h[q] = de[frame] * g[q];
-        atomicAdd(dl + frame*model.descriptors+s, (de[frame]*m[q] + t[q]) / model.q[s]);
-    }
+    seed(model, frame, center, de[frame], m, t, g, h, dradial + channels*Stride);
     if (tid == 0) atomicAdd(db + frame*model.types+center, de[frame]);
     __syncthreads();
     products<true>(model, schedule, m, t, g, h);
