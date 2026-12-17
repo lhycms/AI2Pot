@@ -215,6 +215,17 @@ else:
     linearMtpToEFOpRt = None
 
 
+# Optional CUDA training operators. CPU-only installations keep the original loss.
+mtpr_tt_lib_dir = (os.path.join(ai2pot_lib_dir, "descriptor", "mtpr_tt")
+                   if os.getenv("AI2POT_PATH") else ai2pot_lib_dir)
+mtpr_tt_path = os.path.join(mtpr_tt_lib_dir, "libmtpr_tt_bind_cuda.so")
+if not IS_DARWIN and torch.cuda.is_available() and os.path.exists(mtpr_tt_path):
+    torch.ops.load_library(mtpr_tt_path)
+    mtpr_tt = torch.ops.mtpr_tt
+else:
+    mtpr_tt = None
+
+
 # 6. nnmtp_rt (optional, CUDA-only)
 nnmtp_rt_lib_dir:str = os.path.join(ai2pot_lib_dir, "descriptor", "nnmtp_rt") if os.getenv("AI2POT_PATH") else ai2pot_lib_dir
 nnmtp_rt_bind_cuda_so_path: str = os.path.join(nnmtp_rt_lib_dir, "libnnmtp_rt_bind_cuda.so")
