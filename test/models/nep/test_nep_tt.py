@@ -29,7 +29,8 @@ def example(dtype):
 def compare(shape, dtype, virial):
     nr, na, lmax, cheb, neurons = shape
     torch.manual_seed(123 + lmax)
-    m = Nep([3, 8], n_radial_basis=nr, n_angular_basis=na, l_max=lmax,
+    wide = shape == (4, 4, 4, 8, 30) and dtype == torch.float32
+    m = Nep([3, 8, 40, 57] if wide else [3, 8], n_radial_basis=nr, n_angular_basis=na, l_max=lmax,
             chebyshev_size=cheb, num_neurons=neurons, fit_virial=virial,
             rmax_radial=5., rmax_angular=4., zbl_rmax=2., zbl_typewise_factor=0.).to("cuda", dtype)
     with torch.no_grad():
@@ -38,6 +39,12 @@ def compare(shape, dtype, virial):
         m.conv_energy_tensor.fill_(1.3)
         m.conv_length_tensor.fill_(0.8)
     labels, batch = example(dtype)
+    if wide:
+        batch[5].random_(4)
+        # Cross the 96-edge tile boundary and exercise the reverse refill.
+        batch[3] = batch[3].repeat(1, 1, 2)
+        batch[4] = batch[4].repeat(1, 1, 2, 1)
+        batch[2][0, -3:] = torch.tensor([95, 96, 97], device="cuda")
     args = ((0.3, 2., 0.4, *labels) if virial else (0.3, 2., *labels[:2])) + tuple(batch)
     upstream = torch.tensor([0.7, -0.2], device="cuda", dtype=dtype)
 

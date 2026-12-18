@@ -49,3 +49,35 @@ test checks both loss modes, nonuniform upstream weights, padded batches,
 cutoffs, tiled neighbours, FP32/FP64 and TorchScript export. It also checks
 FP64 finite differences separately for radial coefficients, angular
 coefficients and every network parameter group.
+
+## CUDA graph training
+
+For a single GPU training loop, keep a fixed dataset on the device in
+ExtxyzDataset order. Use native units, local atoms only, all five parameters
+trainable and a single stream. The optional graph needs the updated
+`nep_tt_bind_cuda` library with device loss weights.
+
+```python
+import torch
+from ai2pot.models.nep.graph_training import NepGraph
+
+model.use_tt = True
+# data contains all training frames, including the targets.
+graph = NepGraph(model, data, batch_size=16)
+optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.,
+                              fused=True, capturable=True)
+for epoch in range(5):
+    order = torch.randperm(len(data[0]), device=data[0].device)
+    for indices in order.split(16):
+        losses = graph.step(indices, (0.1, 50., 0.1), optimizer)
+```
+
+Pass three weights even for EF (the third is ignored). Each step replaces
+gradients with the mean-loss gradients, applies EMA clipping capped at 10,
+checks the norm and updates the parameters. It returns detached per-frame
+losses. To use a separate optimizer, call `graph.backward(indices, weights)`
+and then `optimizer.step()`. Learning rates can change between steps as
+Python floats. Rebuild the graph when changing data, model configuration,
+optimizer storage or batch size. A partial final batch is captured separately.
+Graph setup and its memory pools are per training run. Lightning and ordinary
+`model(...)` calls do not enable graph replay.

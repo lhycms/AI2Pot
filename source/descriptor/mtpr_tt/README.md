@@ -76,14 +76,23 @@ Each replay overwrites gradients and returns detached per-frame losses.
 Pass three weights even for EF (the third is unused). The graph gathers
 by CUDA int64 indices, including the final partial batch. It checks the
 gradient norm before updating parameters. The EMA uses 0.9 decay and a
-maximum norm of 10. The first step initializes AdamW and captures separate
-updates for the full and partial batches. Use a single stream and keep the
+maximum norm of 10. The first step initializes AdamW. Subsequent FP32 steps share a captured
+update across full and partial batches. Use a single stream and keep the
 model, data, optimizer state and hyperparameters fixed except for in-place
 parameter updates, the Python learning rate, and loss weights. Recreate
 the graph after moving the model or restoring a checkpoint. For a different
 optimizer, use `graph.backward(idx, weights)` followed by `opt.step()`.
 This path bypasses autograd hooks, gradient accumulation and distributed
 gradient reduction. For those workflows use the ordinary TT loss.
+
+FP32 graphs with eight Chebyshev terms precompute the product schedule,
+trim unused neighbour padding, and reuse each site's moments and their
+energy derivatives during backward. The temporary state costs eight bytes
+per moment per padded atom per frame in the batch. Up to four species,
+the kernel reduces coefficient gradients by neighbour type before writing
+to global memory. Other species counts keep per-edge writes. FP64 and
+other Chebyshev sizes use the general backward path. Rebuild
+`mtpr_tt_bind_cuda` along with the Python update.
 
 For repeated independent runs, pass the same non-default CUDA stream
 via `capture_stream=` to reuse its cuBLAS workspace. FP64 models replay

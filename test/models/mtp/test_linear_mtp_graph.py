@@ -20,19 +20,22 @@ def check(dtype, virial, neural=False, level=18, cheb=8):
     options = {}
     if neural:
         options['num_neurons'] = {2: 1, 16: 33, 20: 120}.get(level, 30)
-        if level == 16:
-            types = [3, 8, 12, 14, 20]
-            data[5].random_(len(types))
-        # The captured gather may drop padding but must keep all valid edges.
-        data[3] = torch.nn.functional.pad(data[3], (0, 16))
-        data[4] = torch.nn.functional.pad(data[4], (0, 0, 0, 16))
+    if level == 16:
+        types = [3, 8, 12, 14, 20]
+        data[5].random_(len(types))
+    # The captured gather may drop padding but must keep all valid edges.
+    data[3] = torch.nn.functional.pad(data[3], (0, 16))
+    data[4] = torch.nn.functional.pad(data[4], (0, 0, 0, 16))
     m = model_cls(types, mtp_level=level, chebyshev_size=cheb, fit_virial=virial,
                   **options, use_tt=True, rmin=1., zbl_rmax=2.).to("cuda", dtype)
+    if not neural and level == 16:
+        m.scaling = 0.75
     with torch.no_grad():
         m.coeffs_tensor.mul_(0.04)
         m.q_scaler_tensor.uniform_(0.75, 1.5)
     ref = copy.deepcopy(m)
     graph = graph_cls(m, data, 2)
+    assert graph.cache_sites == (dtype == torch.float32 and cheb == 8)
     ema = None
     tol = 1e-4 if dtype == torch.float32 else 2e-10
     for i, ids in enumerate(([1, 0], [2], [0, 2], [1])):
@@ -91,7 +94,6 @@ if __name__ == '__main__':
     for precision in (torch.float32, torch.float64):
         for fit_virial in (True, False):
             check(precision, fit_virial, args.nnmtp, min(18, args.max_mtp_level))
-    if args.nnmtp:
-        for level, cheb in ((2, 8), (12, 6), (16, 8), (20, 8)):
-            if level <= args.max_mtp_level:
-                check(torch.float32, True, True, level, cheb)
+    for level, cheb in ((2, 8), (12, 6), (16, 8), (20, 8)):
+        if level <= args.max_mtp_level:
+            check(torch.float32, True, args.nnmtp, level, cheb)

@@ -104,6 +104,7 @@ void predict(const Inputs& in, const Tensor& ck, const Tensor& dk, double zmax, 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+template<bool DeviceWeights>
 Results forward(TensorList x, int64_t nr, int64_t na, int64_t lmax, int64_t cheb,
                 double rc, double ac,
                 double zmax, double factor, const Tensor& ck, const Tensor& dk,
@@ -114,6 +115,13 @@ Results forward(TensorList x, int64_t nr, int64_t na, int64_t lmax, int64_t cheb
     const auto stream = c10::cuda::getCurrentCUDAStream();
     in.check(ck, 4*in.types*in.types);
     in.check(dk, 4*in.types*in.types);
+    Tensor weights;
+    if constexpr (DeviceWeights) {
+        TORCH_CHECK(!targets.empty(), "nep_tt expects device weights");
+        weights = targets.back();
+        in.check(weights, 3);
+        targets = targets.slice(0, targets.size()-1);
+    }
     TORCH_CHECK(targets.size() == 2 || targets.size() == 3, "nep_tt expects EF or EFV");
     const bool virial = targets.size() == 3;
     in.check(targets[0], in.frames);
@@ -136,7 +144,8 @@ Results forward(TensorList x, int64_t nr, int64_t na, int64_t lmax, int64_t cheb
         training_tt::residuals<T><<<in.frames, 256, 0, stream>>>(
             in.batch<T>(), T(we), T(wf), T(wv), targets[0].data_ptr<T>(), targets[1].data_ptr<T>(),
             virial ? targets[2].data_ptr<T>() : nullptr, e.data_ptr<T>(), f.data_ptr<T>(),
-            virial ? v.data_ptr<T>() : nullptr, loss.data_ptr<T>(), stats.data_ptr<T>());
+            virial ? v.data_ptr<T>() : nullptr, loss.data_ptr<T>(), stats.data_ptr<T>(),
+            DeviceWeights ? weights.data_ptr<T>() : nullptr);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         training_tt::rmse<T><<<1, 1, 0, stream>>>(stats.data_ptr<T>(), in.frames);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -144,16 +153,16 @@ Results forward(TensorList x, int64_t nr, int64_t na, int64_t lmax, int64_t cheb
     return {loss, stats, e, f, v};
 }
 
-template<class T, int Cheb>
+template<class T, int Cheb, bool Wide = false>
 void launch_backward(const Inputs& in, const Tensor& e, const Tensor& f, const Tensor& v,
                      Tensor& dc, Tensor& dw, Tensor& db0, Tensor& dw1, Tensor& db)
 {
     const auto m = in.model<T>();
-    const size_t bytes = shared_bytes<T>(m.descriptors, m.angular, m.lmax,
+    const size_t bytes = shared_bytes<T, Wide ? 96 : Tile<T>>(m.descriptors, m.angular, m.lmax,
                                          m.radial+m.angular, in.neurons, m.cheb);
     training_tt::NeuralSeed<T, Head> seed{in.neurons, in.x[HiddenBias].data_ptr<T>(),
         in.x[OutputWeights].data_ptr<T>(), dw.data_ptr<T>(), db0.data_ptr<T>(), dw1.data_ptr<T>()};
-    loss_backward<T, Cheb><<<dim3(in.atoms, in.frames), 256, bytes, c10::cuda::getCurrentCUDAStream()>>>(
+    loss_backward<T, Cheb, Wide><<<dim3(in.atoms, in.frames), 256, bytes, c10::cuda::getCurrentCUDAStream()>>>(
         m, in.batch<T>(), e.data_ptr<T>(), f.data_ptr<T>(), v.numel() ? v.data_ptr<T>() : nullptr,
         dc.data_ptr<T>(), seed, db.data_ptr<T>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -176,6 +185,10 @@ Results backward(TensorList x, int64_t nr, int64_t na, int64_t lmax, int64_t che
     Tensor db0 = gradients(HiddenBias), dw1 = gradients(OutputWeights);
     AT_DISPATCH_FLOATING_TYPES(x[R].scalar_type(), "nep_tt_backward", [&] {
         auto launch = cheb == 8 ? launch_backward<scalar_t, 8> : launch_backward<scalar_t, 0>;
+        if constexpr (std::is_same_v<scalar_t, float>) {
+            if (cheb == 8 && nr == 4 && na == 4 && lmax == 4 && in.width > 64)
+                launch = launch_backward<float, 8, true>;
+        }
         launch(in, e, f, v, dc, dw, db0, dw1, db);
     });
     return {at::matmul(upstream, dc), at::matmul(upstream, dw), at::matmul(upstream, db0),
@@ -183,7 +196,8 @@ Results backward(TensorList x, int64_t nr, int64_t na, int64_t lmax, int64_t che
 }
 
 TORCH_LIBRARY(nep_tt, m) {
-    m.def("loss_forward", &forward);
+    m.def("loss_forward", &forward<false>);
+    m.def("loss_forward_device_weights", &forward<true>);
     m.def("loss_backward", &backward);
 }
 } // namespace ai2pot::nep_tt

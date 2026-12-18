@@ -58,17 +58,17 @@ __device__ void basis(T* values, T* tangents, int size, T rc, T r, T dr, bool ac
 template<class T>
 constexpr int Tile = sizeof(T) == sizeof(double) ? 16 : 32;
 
-template<class T>
+template<class T, int TileSize = Tile<T>>
 size_t shared_bytes(int descriptors, int angular, int lmax, int channels, int neurons, int cheb)
 {
     const int nb = lmax * (lmax + 2);
     return sizeof(T) * (4*descriptors + 2*angular*nb + 2*neurons
-                        + Tile<T> * (3 + 2*(nb+1) + 4*cheb + 2*channels));
+                        + TileSize * (3 + 2*(nb+1) + 4*cheb + (TileSize == 96 ? 2 : 0) + 2*channels));
 }
 
 // One site per block. Propagate the loss direction through the descriptor
 // and neural network, then apply the transposed derivative to the basis.
-template<class T, int Cheb>
+template<class T, int Cheb, bool Wide = false>
 __global__ void loss_backward(Model<T> model, Batch<T> batch,
                               const T* de, const T* df, const T* dv,
                               T* dc, training_tt::NeuralSeed<T, Head> seed, T* db)
@@ -78,10 +78,16 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch,
     const int base = frame * batch.atoms;
     const int i = base + batch.ilist[base + blockIdx.x];
     const int center = batch.types[i], count = batch.degree[i];
+    // The wide variant keeps a full row of up to 96 neighbours live
+    // through the transpose. Dispatch only for the fixed 4+4, L=4 shape.
+    if constexpr (Wide) {
+        model.radial = model.angular = model.lmax = 4;
+        model.descriptors = 20;
+    }
     const int nr = model.radial, channels = nr + model.angular;
     const int L = model.lmax, nb = L*(L+2), ns = model.angular*nb;
     const int nd = model.descriptors, cheb = Cheb ? Cheb : model.cheb;
-    constexpr int tile = Tile<T>;
+    constexpr int tile = Wide ? 96 : Tile<T>;
     extern __shared__ double storage[];
     T* x = reinterpret_cast<T*>(storage);
     T* dx = x + nd;
@@ -94,10 +100,15 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch,
     T* b = du + 3*tile;
     T* dbasis = b + tile*(nb+1);
     T* phi = dbasis + tile*(nb+1);
-    T* dphi = phi + 2*tile*cheb;
-    T* radial = dphi + 2*tile*cheb;
+    // Odd pitch avoids 16-way shared-memory bank conflicts during basis fill.
+    const int pitch = 2*cheb + int(Wide);
+    T* dphi = phi + tile*pitch;
+    T* radial = dphi + tile*pitch;
     T* tangent = radial + tile*channels;
     __shared__ int pair[tile];
+    __shared__ unsigned active[Wide ? 3 : 1];
+    // One lane per (outer type, channel, Chebyshev term) for four species.
+    __shared__ unsigned by_type[Wide ? 12 : 1];
 
     for (int k = tid; k < 4*nd + 2*ns; k += blockDim.x) x[k] = 0;
     __syncthreads();
@@ -105,6 +116,7 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch,
     // B_lm(r)/|r|^l = B_lm(u). Differentiating on the unit sphere folds
     // the inverse-power derivative into du, including on Cartesian axes.
     auto fill = [&](int start, int n) {
+        bool angular = false;
         if (tid < n) {
             const int edge = i*batch.width + start + tid;
             const int j = base + batch.neighbors[edge];
@@ -121,7 +133,7 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch,
                     for (int k = 0; k < 3; ++k) direction[a] -= dv[9*frame+3*a+k] * r[k];
                 dr += u[a] * direction[a];
             }
-            const bool angular = nb && dist <= model.rc && dist <= model.ac;
+            angular = nb && dist <= model.rc && dist <= model.ac;
             for (int a = 0; a < 3; ++a)
                 du[3*tid+a] = angular ? (direction[a] - u[a]*dr)*inv : T(0);
             T* row = b + tid*(nb+1);
@@ -137,13 +149,26 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch,
             } else {
                 for (int k = 0; k < nb; ++k) row[k] = 0;
             }
-            const int off = 2*tid*cheb;
+            const int off = tid*pitch;
             basis(phi+off, dphi+off, cheb, model.rc, dist, dr, dist <= model.rc);
             basis(phi+off+cheb, dphi+off+cheb, cheb, model.ac, dist, dr, angular);
+        }
+        if constexpr (Wide) {
+            if (tid < tile) {
+                unsigned mask = __ballot_sync(0xffffffff, angular);
+                if (tid % 32 == 0) active[tid/32] = mask;
+                if (model.types == 4) {
+                    for (int t = 0; t < 4; ++t) {
+                        unsigned group = __ballot_sync(0xffffffff, tid < n && pair[tid] == center*4+t);
+                        if (tid % 32 == 0) by_type[3*t+tid/32] = group;
+                    }
+                }
+            }
         }
         __syncthreads();
         for (int k = tid; k < n*nb; k += blockDim.x) {
             const int j = k / nb, rem = k % nb;
+            if (Wide && !(active[j/32] & (1u << (j%32)))) continue;
             int l, mp;
             nep_rt::rt_nep_decode_lm<T>(rem, l, mp);
             const auto grad = nep_rt::gradients[rem];
@@ -164,7 +189,7 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch,
         for (int k = tid; k < n*channels; k += blockDim.x) {
             const int j = k / channels, mu = k % channels;
             const T* c = model.coeff + (pair[j]*channels + mu)*cheb;
-            const int off = (2*j + (mu >= nr))*cheb;
+            const int off = j*pitch + (mu >= nr)*cheb;
             T v = 0, d = 0;
             for (int p = 0; p < cheb; ++p) {
                 v += c[p] * phi[off+p];
@@ -174,12 +199,41 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch,
             tangent[k] = d;
         }
         __syncthreads();
-        for (int k = tid; k < nr+ns; k += blockDim.x) {
+        // Four warps sum radial channels while the others form moments.
+        // A serial reduction over all 96 edges would stall the entire block.
+        if (Wide && tid < 128) {
+            const int mu = tid/32;
+            T v = 0, d = 0;
+            for (int j = tid%32; j < n; j += 32) {
+                v += radial[j*channels + mu];
+                d += tangent[j*channels + mu];
+            }
+            for (int stride = 16; stride; stride /= 2) {
+                v += __shfl_down_sync(0xffffffff, v, stride);
+                d += __shfl_down_sync(0xffffffff, d, stride);
+            }
+            if (tid%32 == 0) {
+                x[mu] += v;
+                dx[mu] += d;
+            }
+        }
+        for (int k = Wide ? (tid < 128 ? nr+ns : tid-128+nr) : tid; k < nr+ns; k += blockDim.x) {
             const bool angular = k >= nr;
             const int mu = angular ? nr + (k-nr)/nb : k;
             const int rem = angular ? (k-nr)%nb : 0;
             T v = 0, d = 0;
-            for (int j = 0; j < n; ++j) {
+            // Visit angular edges in their original order, skipping zero
+            // contributions beyond the angular cutoff.
+            if (Wide && angular) {
+                for (int warp = 0; warp < 3; ++warp) {
+                    for (unsigned mask = active[warp]; mask; mask &= mask-1) {
+                        const int j = 32*warp + __ffs(mask)-1;
+                        const int idx = j*channels + mu, q = j*(nb+1) + rem;
+                        v += radial[idx]*b[q];
+                        d += tangent[idx]*b[q] + radial[idx]*dbasis[q];
+                    }
+                }
+            } else for (int j = 0; j < n; ++j) {
                 const int idx = j*channels + mu;
                 if (angular) {
                     const int q = j*(nb+1) + rem;
@@ -242,18 +296,42 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch,
                 a = h[mu];
                 z = g[mu];
             } else {
+                if (Wide && !(active[j/32] & (1u << (j%32)))) continue;
                 for (int rem = 0; rem < nb; ++rem) {
                     const int q = j*(nb+1)+rem, c = (mu-nr)*nb+rem;
                     a += ds[c]*b[q] + s[c]*dbasis[q];
                     z += s[c]*b[q];
                 }
             }
-            const int off = (2*j + (mu >= nr))*cheb;
+            if (Wide && model.types == 4) {
+                radial[k] = a;
+                tangent[k] = z;
+                continue;
+            }
+            const int off = j*pitch + (mu >= nr)*cheb;
             const int dst = ((frame*model.types*model.types + pair[j])*channels + mu)*cheb;
             for (int p = 0; p < cheb; ++p)
                 atomicAdd(dc + dst+p, a*phi[off+p] + z*dphi[off+p]);
         }
         __syncthreads();
+        if (Wide && model.types == 4) {
+            // Reduce in neighbour order and issue one coalesced atomic per
+            // coefficient instead of eight strided atomics per edge/channel.
+            const int outer = tid/64, mu = (tid/8)%8, p = tid%8;
+            T sum = 0;
+            for (int warp = 0; warp < 3; ++warp) {
+                unsigned mask = by_type[3*outer + warp];
+                if (mu >= nr) mask &= active[warp];
+                for (; mask; mask &= mask-1) {
+                    const int j = 32*warp + __ffs(mask)-1;
+                    const int k = j*channels + mu;
+                    const int off = j*pitch + (mu >= nr)*cheb + p;
+                    sum += radial[k]*phi[off] + tangent[k]*dphi[off];
+                }
+            }
+            atomicAdd(dc + (frame*4 + center)*256 + tid, sum);
+            __syncthreads();
+        }
     }
 }
 

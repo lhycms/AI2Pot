@@ -308,7 +308,7 @@ void rt_zbl_phi(CoordType& phi,
 
 // 4. EF/EFV kernel: one CUDA block per atom
 //    CHEB_SIZE > 0 specializes the hot loops for a compile-time chebyshev size.
-template <typename CoordType, bool WITH_VIRIAL, int CHEB_SIZE>
+template <typename CoordType, bool WITH_VIRIAL, int CHEB_SIZE, bool SaveTraining = false>
 __global__ __launch_bounds__(RT_BLOCK_SIZE, RT_MIN_BLOCKS)
 void find_efv_rt_kernel(
     CoordType* betot_ptr,
@@ -347,7 +347,7 @@ void find_efv_rt_kernel(
     CoordType zbl_typewise_factor,
     const CoordType* zbl_cks,
     const CoordType* zbl_dks,
-    const int* schedule)
+    const int* schedule, CoordType* saved = nullptr)
 {
     extern __shared__ char smem_raw[];
 
@@ -663,6 +663,15 @@ void find_efv_rt_kernel(
     mtp_schedule::apply<true>(schedule, alpha_moments_count, alpha_index_times_count,
                                s_mom, s_dmom);
 #endif
+
+    // Persist both moment arrays for the mixed derivative of the TT loss.
+    // Index by the physical atom, including for non-identity ilists.
+    if constexpr (SaveTraining) {
+        const size_t site = size_t(istruct)*natoms_pad + center;
+        CoordType* dst = saved + site*2*alpha_moments_count;
+        for (int i = tid; i < 2*alpha_moments_count; i += bdim)
+            dst[i] = s_mom[i];
+    }
 
     // 4.9. Forces and virial
 #if !RT_SKIP_FORCE
