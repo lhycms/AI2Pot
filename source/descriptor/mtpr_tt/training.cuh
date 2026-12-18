@@ -92,7 +92,7 @@ struct Inputs {
     }
 };
 
-template<class Head>
+template<class Head, bool DeviceWeights = false>
 Results forward(TensorList x, int64_t moments, int64_t channels, int64_t cheb,
                 double scale, double rmax, double rmin,
                 double zmax, double factor, const Tensor& ck, const Tensor& dk,
@@ -103,6 +103,14 @@ Results forward(TensorList x, int64_t moments, int64_t channels, int64_t cheb,
     const auto stream = c10::cuda::getCurrentCUDAStream();
     in.check(ck, 4*in.types*in.types);
     in.check(dk, 4*in.types*in.types);
+    // Graph replay varies the three loss weights without a host sync.
+    Tensor weights;
+    if constexpr (DeviceWeights) {
+        TORCH_CHECK(!targets.empty(), "mtpr_tt expects device weights");
+        weights = targets.back();
+        in.check(weights, 3);
+        targets = targets.slice(0, targets.size()-1);
+    }
     TORCH_CHECK(targets.size() == 2 || targets.size() == 3, "mtpr_tt expects EF or EFV");
     const bool virial = targets.size() == 3;
     in.check(targets[0], in.frames);
@@ -126,7 +134,8 @@ Results forward(TensorList x, int64_t moments, int64_t channels, int64_t cheb,
         training_tt::residuals<T><<<in.frames, 256, 0, stream>>>(
             in.batch<T>(), T(we), T(wf), T(wv), targets[0].data_ptr<T>(), targets[1].data_ptr<T>(),
             virial ? targets[2].data_ptr<T>() : nullptr, e.data_ptr<T>(), f.data_ptr<T>(),
-            virial ? v.data_ptr<T>() : nullptr, loss.data_ptr<T>(), stats.data_ptr<T>());
+            virial ? v.data_ptr<T>() : nullptr, loss.data_ptr<T>(), stats.data_ptr<T>(),
+            DeviceWeights ? weights.data_ptr<T>() : nullptr);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         training_tt::rmse<T><<<1, 1, 0, stream>>>(stats.data_ptr<T>(), in.frames);
         C10_CUDA_KERNEL_LAUNCH_CHECK();

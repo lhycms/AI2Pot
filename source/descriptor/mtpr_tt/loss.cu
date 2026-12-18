@@ -62,6 +62,7 @@ struct LinearHead {
 
 TORCH_LIBRARY(mtpr_tt, m) {
     m.def("loss_forward", &forward<LinearHead>);
+    m.def("loss_forward_device_weights", &forward<LinearHead, true>);
     m.def("loss_backward", &backward<LinearHead>);
 }
 } // namespace ai2pot::mtpr_tt

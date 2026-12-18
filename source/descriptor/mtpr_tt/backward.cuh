@@ -40,8 +40,9 @@ __device__ void products(const Model<T>& model, const int* schedule,
     const int packed = (int(offsets - schedule) + model.moments + 4) & ~3;
     const auto* entries = reinterpret_cast<const int2*>(schedule + packed);
     const bool compact = schedule[1] & mtp_schedule::COMPACT;
-    for (int step = 2; step <= schedule[0]; ++step) {
-        const int level = Reverse ? schedule[0] + 2 - step : step;
+    const int depth = schedule[0];
+    for (int step = 2; step <= depth; ++step) {
+        const int level = Reverse ? depth + 2 - step : step;
         const int start = compact ? offsets[level - 1] : 0;
         const int stop = compact ? offsets[level] : model.edges;
         for (int j = start + threadIdx.x; j < stop; j += blockDim.x) {
@@ -76,13 +77,16 @@ __device__ void products(const Model<T>& model, const int* schedule,
     }
 }
 
-constexpr int Tile = 32;
-constexpr int Stride = Tile + 1;
+// Keep typical FP32 environments in one tile. Limit the FP64 shared
+// memory footprint and pad each row to avoid power-of-two bank strides.
+template<class T>
+constexpr int neighbor_tile = sizeof(T) == 4 ? 56 : 32;
 constexpr int K = MAX_ALPHA_INDEX_BASIC;
 
 template<class T>
 __device__ void angular(const T* powers, const int* row, T& value, T& tangent)
 {
+    constexpr int Stride = neighbor_tile<T> + 1;
     const T* x = powers + row[1] * Stride;
     const T* y = powers + (K + row[2]) * Stride;
     const T* z = powers + (2*K + row[3]) * Stride;
@@ -97,6 +101,7 @@ template<class T>
 __device__ void geometry(const T* r, const T* fi, const T* fj, const T* v,
                          T* powers, T& dist, T& dr)
 {
+    constexpr int Stride = neighbor_tile<T> + 1;
     dist = sqrt(r[0]*r[0] + r[1]*r[1] + r[2]*r[2]);
     const T inv = T(1) / dist;
     T u[3], du[3];
@@ -126,6 +131,7 @@ __device__ void geometry(const T* r, const T* fi, const T* fj, const T* v,
 template<class T>
 __host__ __device__ size_t shared_bytes(int moments, int channels, int cheb)
 {
+    constexpr int Stride = neighbor_tile<T> + 1;
     return sizeof(T) * (4*moments + Stride*(6*K + 2*cheb + 2*channels));
 }
 
@@ -134,6 +140,8 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch, const int* schedul
                               const T* de, const T* df, const T* dv,
                               T* dc, Seed seed, T* db)
 {
+    constexpr int Tile = neighbor_tile<T>;
+    constexpr int Stride = neighbor_tile<T> + 1;
     const int frame = blockIdx.y, tid = threadIdx.x;
     if (blockIdx.x >= batch.counts[frame]) return;
     const int base = frame * batch.atoms;
@@ -151,19 +159,8 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch, const int* schedul
     T* dbasis = basis + cheb*Stride;
     T* radial = dbasis + cheb*Stride;
     T* dradial = radial + channels*Stride;
-    __shared__ int first[MAX_NUM_MUS], last[MAX_NUM_MUS], pair[Tile];
-
+    __shared__ int pair[Tile];
     for (int q = tid; q < 4*M; q += blockDim.x) m[q] = 0;
-    if (tid < channels) {
-        first[tid] = model.bases;
-        last[tid] = -1;
-    }
-    __syncthreads();
-    for (int q = tid; q < model.bases; q += blockDim.x) {
-        const int mu = model.basic[q][0];
-        atomicMin(first + mu, q);
-        atomicMax(last + mu, q);
-    }
     __syncthreads();
 
     // Ascend through the tiles to assemble m and t. Descend to project
@@ -209,6 +206,7 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch, const int* schedul
         for (int q = tid; q < model.bases; q += blockDim.x) {
             const int* row = model.basic[q];
             T value = m[q], tangent = t[q];
+            #pragma unroll 8
             for (int l = 0; l < n; ++l) {
                 T p, dp;
                 angular(powers + l, row, p, dp);
@@ -233,19 +231,43 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch, const int* schedul
     for (; start >= 0 && count; start -= Tile) {
         const int n = min(Tile, count - start);
         if (start + n < count) fill(n);
-        // Sum over Cartesian components BEFORE the Chebyshev loop.
-        // One global update per neighbour and parameter, not per basis.
-        for (int p = tid; p < n*channels; p += blockDim.x) {
-            const int l = p % n, mu = p / n;
+        // Partition by basic moment rather than by channel. Each group
+        // covers all neighbours and reduces a slice of the Cartesian
+        // components. Reuse the radial tile for the partial derivatives.
+        for (int p = tid; p < 2*channels*Stride; p += blockDim.x) radial[p] = 0;
+        __syncthreads();
+        constexpr int group = (Tile + 31) / 32 * 32;
+        const int lane = tid % group;
+        if (lane < n) {
+            const int groups = blockDim.x / group;
+            const int part = tid / group;
+            const int begin = model.bases * part / groups;
+            const int end = model.bases * (part + 1) / groups;
+            int mu = -1;
             T a = 0, b = 0;
-            for (int q = first[mu]; q <= last[mu]; ++q) {
+            auto flush = [&] {
+                atomicAdd(radial + mu*Stride+lane, a);
+                atomicAdd(dradial + mu*Stride+lane, b);
+            };
+            #pragma unroll 4
+            for (int q = begin; q < end; ++q) {
                 const int* row = model.basic[q];
-                if (row[0] != mu) continue;
+                if (mu != row[0]) {
+                    if (mu >= 0) flush();
+                    mu = row[0];
+                    a = b = 0;
+                }
                 T v, dvq;
-                angular(powers + l, row, v, dvq);
+                angular(powers + lane, row, v, dvq);
                 a += h[q]*v + g[q]*dvq;
                 b += g[q]*v;
             }
+            if (mu >= 0) flush();
+        }
+        __syncthreads();
+        for (int p = tid; p < n*channels; p += blockDim.x) {
+            const int l = p % n, mu = p / n;
+            const T a = radial[mu*Stride+l], b = dradial[mu*Stride+l];
             const int idx = ((frame*model.types*model.types + pair[l])*channels + mu)*cheb;
             for (int k = 0; k < cheb; ++k)
                 atomicAdd(dc + idx + k, a*basis[k*Stride+l] + b*dbasis[k*Stride+l]);

@@ -9,8 +9,14 @@ namespace ai2pot::training_tt {
 template<class T, class Batch>
 __global__ void residuals(Batch batch, T we, T wf, T wv,
                           const T* et, const T* ft, const T* vt,
-                          T* e, T* f, T* v, T* loss, T* stats)
+                          T* e, T* f, T* v, T* loss, T* stats,
+                          const T* weights = nullptr)
 {
+    if (weights) {
+        we = weights[0];
+        wf = weights[1];
+        wv = weights[2];
+    }
     const int b = blockIdx.x, tid = threadIdx.x, n = batch.counts[b];
     __shared__ T sum[256];
     T fs = 0;
