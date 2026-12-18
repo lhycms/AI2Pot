@@ -31,7 +31,7 @@ struct Batch {
 // Apply the product rule to (value, tangent), then its transpose to
 // (adjoint, directional derivative of adjoint). The energy residual
 // enters the latter at the scalar moment seeds.
-template<bool Reverse, class T>
+template<bool Reverse, bool Cached, class T>
 __device__ void products(const Model<T>& model, const int* schedule,
                          T* m, T* t, T* g, T* h)
 {
@@ -64,12 +64,14 @@ __device__ void products(const Model<T>& model, const int* schedule,
             }
             if constexpr (Reverse) {
                 const T gc = g[d] * c, hc = h[d] * c;
-                atomicAdd(g + a, gc * m[b]);
-                atomicAdd(g + b, gc * m[a]);
+                if constexpr (!Cached) {
+                    atomicAdd(g + a, gc * m[b]);
+                    atomicAdd(g + b, gc * m[a]);
+                }
                 atomicAdd(h + a, hc * m[b] + gc * t[b]);
                 atomicAdd(h + b, hc * m[a] + gc * t[a]);
             } else {
-                atomicAdd(m + d, c * m[a] * m[b]);
+                if constexpr (!Cached) atomicAdd(m + d, c * m[a] * m[b]);
                 atomicAdd(t + d, c * (t[a] * m[b] + m[a] * t[b]));
             }
         }
@@ -135,8 +137,9 @@ __host__ __device__ size_t shared_bytes(int moments, int channels, int cheb)
     return sizeof(T) * (4*moments + Stride*(6*K + 2*cheb + 2*channels));
 }
 
-template<class T, int Cheb, class Seed>
-__global__ void loss_backward(Model<T> model, Batch<T> batch, const int* schedule,
+template<class T, int Cheb, class Seed, bool Cached>
+__device__ __forceinline__ void loss_backward_impl(
+                              Model<T> model, Batch<T> batch, const int* schedule,
                               const T* de, const T* df, const T* dv,
                               T* dc, Seed seed, T* db)
 {
@@ -160,7 +163,22 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch, const int* schedul
     T* radial = dbasis + cheb*Stride;
     T* dradial = radial + channels*Stride;
     __shared__ int pair[Tile];
-    for (int q = tid; q < 4*M; q += blockDim.x) m[q] = 0;
+    __shared__ unsigned masks[Cached ? 8 : 1];
+    __shared__ uchar4 rows[Cached ? 256 : 1];
+    if constexpr (Cached) {
+        if (tid < model.bases) {
+            const int* r = model.basic[tid];
+            rows[tid] = make_uchar4(r[0], r[1], r[2], r[3]);
+        }
+        const T* site = seed.site(i, M);
+        for (int q = tid; q < M; q += blockDim.x) {
+            m[q] = site[q];
+            g[q] = site[M+q];
+            t[q] = h[q] = 0;
+        }
+    } else {
+        for (int q = tid; q < 4*M; q += blockDim.x) m[q] = 0;
+    }
     __syncthreads();
 
     // Ascend through the tiles to assemble m and t. Descend to project
@@ -211,10 +229,10 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch, const int* schedul
                 T p, dp;
                 angular(powers + l, row, p, dp);
                 const int idx = row[0]*Stride+l;
-                value += p * radial[idx];
+                if constexpr (!Cached) value += p * radial[idx];
                 tangent += p * dradial[idx] + dp * radial[idx];
             }
-            m[q] = value;
+            if constexpr (!Cached) m[q] = value;
             t[q] = tangent;
         }
         __syncthreads();
@@ -222,11 +240,14 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch, const int* schedul
         start += Tile;
     }
 
-    products<false>(model, schedule, m, t, g, h);
-    seed(model, frame, center, de[frame], m, t, g, h, dradial + channels*Stride);
+    products<false, Cached>(model, schedule, m, t, g, h);
+    if constexpr (Cached)
+        seed(model, frame, center, de[frame], m, t, h, dradial + channels*Stride, i);
+    else
+        seed(model, frame, center, de[frame], m, t, g, h, dradial + channels*Stride);
     if (tid == 0) atomicAdd(db + frame*model.types+center, de[frame]);
     __syncthreads();
-    products<true>(model, schedule, m, t, g, h);
+    products<true, Cached>(model, schedule, m, t, g, h);
 
     for (; start >= 0 && count; start -= Tile) {
         const int n = min(Tile, count - start);
@@ -235,6 +256,17 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch, const int* schedul
         // covers all neighbours and reduces a slice of the Cartesian
         // components. Reuse the radial tile for the partial derivatives.
         for (int p = tid; p < 2*channels*Stride; p += blockDim.x) radial[p] = 0;
+        // For small type maps collect neighbour bitsets. The projection
+        // below then issues only one global update per site/parameter.
+        if constexpr (Cached) {
+            if (model.types <= 4) {
+                const int warp = tid / 32;
+                const int l = tid%32 + (warp%2)*32;
+                const unsigned mask = __ballot_sync(0xffffffff,
+                    l < n && pair[l] == center * model.types + warp/2);
+                if (tid%32 == 0) masks[warp] = mask;
+            }
+        }
         __syncthreads();
         constexpr int group = (Tile + 31) / 32 * 32;
         const int lane = tid % group;
@@ -251,7 +283,18 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch, const int* schedul
             };
             #pragma unroll 4
             for (int q = begin; q < end; ++q) {
+                int local[4];
                 const int* row = model.basic[q];
+                if constexpr (Cached) {
+                    if (model.bases <= 256) {
+                        const uchar4 v = rows[q];
+                        local[0] = v.x;
+                        local[1] = v.y;
+                        local[2] = v.z;
+                        local[3] = v.w;
+                        row = local;
+                    }
+                }
                 if (mu != row[0]) {
                     if (mu >= 0) flush();
                     mu = row[0];
@@ -265,15 +308,43 @@ __global__ void loss_backward(Model<T> model, Batch<T> batch, const int* schedul
             if (mu >= 0) flush();
         }
         __syncthreads();
-        for (int p = tid; p < n*channels; p += blockDim.x) {
-            const int l = p % n, mu = p / n;
-            const T a = radial[mu*Stride+l], b = dradial[mu*Stride+l];
-            const int idx = ((frame*model.types*model.types + pair[l])*channels + mu)*cheb;
-            for (int k = 0; k < cheb; ++k)
-                atomicAdd(dc + idx + k, a*basis[k*Stride+l] + b*dbasis[k*Stride+l]);
+        if (Cached && model.types <= 4) {
+            for (int p = tid; p < model.types*channels*cheb; p += blockDim.x) {
+                const int outer = p / (channels*cheb), mu = (p/cheb)%channels, k = p%cheb;
+                T grad = 0;
+                #pragma unroll
+                for (int w = 0; w < 2; ++w) {
+                    unsigned bits = masks[2*outer+w];
+                    while (bits) {
+                        const int l = 32*w + __ffs(bits)-1;
+                        grad += radial[mu*Stride+l]*basis[k*Stride+l]
+                              + dradial[mu*Stride+l]*dbasis[k*Stride+l];
+                        bits &= bits-1;
+                    }
+                }
+                const int base_idx = (frame*model.types+center)*model.types*channels*cheb;
+                atomicAdd(dc + base_idx + p, grad);
+            }
+        } else {
+            for (int p = tid; p < n*channels; p += blockDim.x) {
+                const int l = p % n, mu = p / n;
+                const T a = radial[mu*Stride+l], b = dradial[mu*Stride+l];
+                const int idx = ((frame*model.types*model.types + pair[l])*channels + mu)*cheb;
+                for (int k = 0; k < cheb; ++k)
+                    atomicAdd(dc + idx + k, a*basis[k*Stride+l] + b*dbasis[k*Stride+l]);
+            }
         }
+        if (Cached && !start) break;
         __syncthreads();
     }
+}
+
+template<class T, int Cheb, class Seed>
+__global__ void loss_backward(Model<T> model, Batch<T> batch, const int* schedule,
+                              const T* de, const T* df, const T* dv,
+                              T* dc, Seed seed, T* db)
+{
+    loss_backward_impl<T, Cheb, Seed, false>(model, batch, schedule, de, df, dv, dc, seed, db);
 }
 
 } // namespace ai2pot::mtpr_tt

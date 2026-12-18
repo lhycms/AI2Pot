@@ -320,8 +320,8 @@ void rt_zbl_phi(CoordType& phi,
 
 // 4. EF/EFV kernel: one CUDA block per atom
 //    CHEB_SIZE > 0 specializes the hot loops for a compile-time chebyshev size.
-template <typename CoordType, bool WITH_VIRIAL, int CHEB_SIZE>
-__global__ __launch_bounds__(RT_BLOCK_SIZE, RT_MIN_BLOCKS)
+template <typename CoordType, bool WITH_VIRIAL, int CHEB_SIZE, bool SaveTraining = false>
+__global__ __launch_bounds__(RT_BLOCK_SIZE, SaveTraining ? 5 : RT_MIN_BLOCKS)
 void find_efv_nnmtp_rt_kernel(
     CoordType* betot_ptr,
     CoordType (*bforce)[3],
@@ -361,7 +361,8 @@ void find_efv_nnmtp_rt_kernel(
     CoordType zbl_typewise_factor,
     const CoordType* zbl_cks,
     const CoordType* zbl_dks,
-    const int* schedule)
+    const int* schedule,
+    CoordType* training = nullptr)
 {
     extern __shared__ char smem_raw[];
 
@@ -722,14 +723,27 @@ void find_efv_nnmtp_rt_kernel(
                                s_mom, s_dmom);
 #endif
 
+    // The training specialization retains primal moments and their
+    // *complete* adjoints, including non-scalar intermediates. The default
+    // inference instantiation has no state writes.
+    if constexpr (SaveTraining) {
+        CoordType* site = training + (size_t(istruct)*natoms_pad + center)
+                                   * (2*alpha_moments_count + num_neurons);
+        for (int k=tid; k<2*alpha_moments_count; k+=bdim)
+            site[k] = s_mom[k];
+        for (int p=tid; p<num_neurons; p+=bdim)
+            site[2*alpha_moments_count+p] = rt_safe_tanh(s_h[p]);
+    }
+
     // 4.9. Forces and virial
 #if !RT_SKIP_FORCE
     for (;;) {
         int first_generic = 0;
         if constexpr (std::is_same<CoordType, float>::value && CHEB_SIZE == 8) {
             static_assert(RT_BLOCK_SIZE % 32 == 0);
-            if (nmus == 4 && (schedule[1] & mtp_schedule::ORDERED)) {
-                mtp_polynomial::cached_forces<RT_POLY_DEGREE, RT_KMAX, RT_BLOCK_SIZE/32, WITH_VIRIAL>(
+            constexpr int degree = SaveTraining ? 7 : RT_POLY_DEGREE;
+            if (nmus == (degree+1)/2+1 && (schedule[1] & mtp_schedule::ORDERED)) {
+                mtp_polynomial::cached_forces<degree, RT_KMAX, RT_BLOCK_SIZE/32, WITH_VIRIAL, SaveTraining>(
                     num_cached, nmus, rmax, s_dist, s_vec, s_invdp, s_S, s_D,
                     s_dmom, s_cp, sfirstneigh+start, force, s_fcenter, s_virial);
                 first_generic = num_cached;

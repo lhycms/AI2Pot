@@ -89,7 +89,17 @@ __device__ __forceinline__ void for_degrees(F store, std::integer_sequence<int, 
     (store(std::integral_constant<int, K>{}), ...);
 }
 
-template<int MaxDegree, int Powers, int Warps, bool Virial>
+// All lanes participate, including zero contributions from the last tile.
+__device__ __forceinline__ void add_warp_sum(float* dst, float value)
+{
+    #pragma unroll
+    for (int off=16; off; off/=2)
+        value += __shfl_down_sync(0xffffffff, value, off);
+    if (threadIdx.x%32 == 0)
+        atomicAdd(dst, value);
+}
+
+template<int MaxDegree, int Powers, int Warps, bool Virial, bool WarpReduce = false>
 __device__ __forceinline__ void cached_forces(
     int count, int channels, float cutoff, const float* dist, const float* vec,
     const float* invdp, const float* S, const float* D, const float* dmom,
@@ -117,22 +127,29 @@ __device__ __forceinline__ void cached_forces(
         for_degrees(store, std::make_integer_sequence<int, MaxDegree+1>{});
     }
     __syncthreads();
-    for (int n=threadIdx.x; n<count; n+=blockDim.x) {
-        if (dist[n] > cutoff)
+    const int limit = WarpReduce ? (count+31)/32*32 : count;
+    for (int n=threadIdx.x; n<limit; n+=blockDim.x) {
+        const bool valid = n<count && !(dist[n] > cutoff);
+        if (!WarpReduce && !valid)
             continue;
-        const int j = neighbours[n];
         #pragma unroll
         for (int d=0; d<3; ++d) {
             float f = 0;
-            #pragma unroll
-            for (int k=0; k<=MaxDegree; ++k)
-                f += scratch[(3*k+d)*count+n];
-            atomicAdd(center+d, f);
-            atomicAdd(&force[j][d], -f);
-            if (Virial) {
+            if (valid) {
                 #pragma unroll
-                for (int a=0; a<3; ++a)
-                    atomicAdd(virial+3*d+a, -f*vec[3*n+a]);
+                for (int k=0; k<=MaxDegree; ++k)
+                    f += scratch[(3*k+d)*count+n];
+                atomicAdd(&force[neighbours[n]][d], -f);
+            }
+            if constexpr (WarpReduce) add_warp_sum(center+d, f);
+            else atomicAdd(center+d, f);
+            if constexpr (Virial) {
+                #pragma unroll
+                for (int a=0; a<3; ++a) {
+                    const float v = valid ? -f*vec[3*n+a] : 0.f;
+                    if constexpr (WarpReduce) add_warp_sum(virial+3*d+a, v);
+                    else atomicAdd(virial+3*d+a, v);
+                }
             }
         }
     }

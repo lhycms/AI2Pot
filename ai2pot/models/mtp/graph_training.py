@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: LGPL-3.0-only
-"""CUDA graph replay for fixed-shape, GPU-resident LinearMtp training."""
+"""CUDA graph replay for fixed-shape, GPU-resident MTP training."""
 import torch
 
-from ai2pot.fromcc import mtpr_tt
+from ai2pot.fromcc import mtpr_tt, nnmtp_tt
 
 
-class LinearMtpGraph:
+class _MtpGraph:
     """Gather a minibatch, differentiate its mean TT loss and clip gradients.
 
     Supply the full CUDA dataset in ExtxyzDataset order, with optional
@@ -16,12 +16,12 @@ class LinearMtpGraph:
     """
 
     def __init__(self, model, dataset, batch_size, *, capture_stream=None):
-        self.params = (model.coeffs_tensor, model.linear_coeffs_tensor, model.type_bias_tensor)
+        self.params, self.scale = self._parameters(model)
         p = self.params[0]
-        if not p.is_cuda or not model.use_tt or mtpr_tt is None:
-            raise ValueError("LinearMtpGraph requires CUDA and use_tt=True")
+        if not p.is_cuda or not model.use_tt or self.ops is None:
+            raise ValueError(f"{type(self).__name__} requires CUDA, the TT library and use_tt=True")
         if not all(x.requires_grad for x in self.params):
-            raise ValueError("Graph training requires all three parameters to be trainable")
+            raise ValueError("Graph training requires all parameters to be trainable")
         if model.conv_energy_tensor.item() != 1 or model.conv_length_tensor.item() != 1:
             raise ValueError("Graph training requires native units")
         if model.zbl_rmax > 0 and model.zbl_typewise_factor != 0:
@@ -35,13 +35,24 @@ class LinearMtpGraph:
         if dataset[6].any().item():
             raise ValueError("Graph training requires local atoms only")
         self.data = (*dataset[:6], *dataset[7:9 + int(model.fit_virial)])
+        self._schedule = None
+        if self.cache_sites:
+            # Eliminate unused padding once, before gathering minibatches.
+            width = max(1, int(dataset[2].max().item()))
+            if width > dataset[4].size(2) or dataset[3].shape != dataset[4].shape[:-1]:
+                raise ValueError("Invalid neighbour table width")
+            self.data = (*self.data[:3], *(x[:, :, :width].contiguous() for x in self.data[3:5]),
+                         *self.data[5:])
         self.model = model
         # Keep captured allocations alive even if the caller moves the module.
         self._storage = tuple(x.detach() for x in (*self.params, *model.buffers(), *self.data))
         self.weights = p.new_zeros(3)
         self.ema = p.new_full((), float('nan'))
         self.graphs = {}
-        self.updates = {}
+        self._update = None
+        self._initialized = False
+        # All shapes must feed the same gradient addresses to captured AdamW.
+        self._shared_grads = [torch.empty_like(p) for p in self.params] if n % batch_size else None
         self.optimizer = None
         with torch.cuda.device(p.device):
             # Reuse a side stream across runs to share the cuBLAS workspace.
@@ -51,9 +62,10 @@ class LinearMtpGraph:
             self._stream = stream
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
+                # Initialize the stream's BLAS workspace and static schedule once.
+                self._run(torch.zeros(1, device=p.device, dtype=torch.long))
                 for size in sorted({batch_size, n % batch_size} - {0}):
-                    index = torch.arange(size, device=p.device)
-                    self._run(index)
+                    index = torch.empty(size, device=p.device, dtype=torch.long)
                     graph = torch.cuda.CUDAGraph()
                     graph.capture_begin()
                     try:
@@ -65,31 +77,57 @@ class LinearMtpGraph:
             torch.cuda.current_stream().wait_stream(stream)
 
     @torch.no_grad()
-    def _run(self, index):
+    def _loss_grad(self, index):
         m = self.model
-        batch = [x.index_select(0, index) for x in self.data]
-        inputs = (*self.params, m.q_scaler_tensor, m.alpha_index_basic_tensor,
+        # Parallelize across frames as well as neighbours for wide rows.
+        if self.cache_sites and len(index) > 1:
+            batch = []
+            for x in self.data:
+                rows = x.reshape(len(x), -1)
+                take = index[:, None].expand(-1, rows.size(1))
+                batch.append(rows.gather(0, take).view(len(index), *x.shape[1:]))
+        else:
+            batch = [x.index_select(0, index) for x in self.data]
+        coeffs, weights, *hidden, bias = self.params
+        inputs = (coeffs, weights, bias, m.q_scaler_tensor, m.alpha_index_basic_tensor,
                   m.alpha_index_times_tensor, m.alpha_moment_mapping_tensor,
-                  *batch[:6], m.type_map_tensor)
-        config = (m.alpha_moments_count, m.nmus, m.chebyshev_size, m.scaling, m.rmax, m.rmin)
-        loss, _, *state = mtpr_tt.loss_forward_device_weights(
-            inputs, *config, m.zbl_rmax, m.zbl_typewise_factor,
-            m.zbl_cks_tensor, m.zbl_dks_tensor, 0., 0., 0., [*batch[6:], self.weights])
-        grads = mtpr_tt.loss_backward(inputs, *config, *state, torch.full_like(loss, 1 / len(index)))
+                  *batch[:6], m.type_map_tensor, *hidden)
+        config = (m.alpha_moments_count, m.nmus, m.chebyshev_size, self.scale, m.rmax, m.rmin)
+        zbl = (m.zbl_rmax, m.zbl_typewise_factor, m.zbl_cks_tensor, m.zbl_dks_tensor)
+        targets = [*batch[6:], self.weights]
+        if self.cache_sites:
+            if self._schedule is None:
+                self._schedule = self.ops.graph_schedule(inputs, *config)
+            loss, stats, *grads = self.ops.graph_loss(inputs, *config, *zbl, targets, self._schedule)
+        else:
+            loss, stats, *state = self.ops.loss_forward_device_weights(
+                inputs, *config, *zbl, 0., 0., 0., targets)
+            grads = self.ops.loss_backward(inputs, *config, *state, torch.full_like(loss, 1 / len(index)))
+        return loss, stats, grads
+
+    @torch.no_grad()
+    def _run(self, index):
+        loss, _, grads = self._loss_grad(index)
         norm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(grads)))
         torch._foreach_mul_(grads, (1e10 / (norm + 1e-6)).clamp_max(1.))
         self.ema.copy_(torch.where(self.ema.isnan(), norm, .9*self.ema + .1*norm))
         clipped_norm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(grads)))
         torch._foreach_mul_(grads, (self.ema.clamp_max(10.) / (clipped_norm + 1e-6)).clamp_max(1.))
+        if self._shared_grads is not None:
+            torch._foreach_copy_(self._shared_grads, grads)
+            grads = self._shared_grads
         return loss, norm.isfinite(), grads
 
     def backward(self, indices, weights):
         """Use CUDA int64 frame indices and three E/F/V weights. Return detached losses."""
+        return self._backward(indices, weights)
+
+    def _backward(self, indices, weights, update_group=None):
         if (indices.ndim != 1 or indices.dtype != torch.long or indices.device != self.weights.device
                 or len(indices) not in self.graphs):
             raise ValueError("Expected CUDA int64 indices of full or tail batch size")
         if any(p.data_ptr() != saved.data_ptr() for p, saved in zip(self.params, self._storage)):
-            raise RuntimeError("Recreate LinearMtpGraph after moving parameters")
+            raise RuntimeError("Recreate the training graph after moving parameters")
         graph, index, (loss, finite, grads) = self.graphs[len(indices)]
         index.copy_(indices)
         values = torch.as_tensor(weights, dtype=self.weights.dtype)
@@ -97,11 +135,18 @@ class LinearMtpGraph:
             raise ValueError("Expected three E/F/V weights")
         self.weights.copy_(values, non_blocking=True)
         graph.replay()
-        if not finite.item():
-            raise RuntimeError("Non-finite LinearMtp gradient norm")
+        result = loss.clone()
         for p, grad in zip(self.params, grads):
             p.grad = grad
-        return loss.clone()
+        if update_group is not None:
+            # Overlap host capture with backward on the second batch. Capture
+            # only records work. Replay still requires a finite gradient norm.
+            self.lr.fill_(update_group['lr'])
+            if self._update is None:
+                self._capture_update(update_group)
+        if not finite.item():
+            raise RuntimeError("Non-finite MTP gradient norm")
+        return result
 
     def step(self, indices, weights, optimizer):
         """Replay backward and a single-group fused AdamW update.
@@ -124,40 +169,60 @@ class LinearMtpGraph:
         rate = group['lr']
         if not isinstance(rate, (float, int)):
             raise ValueError("Expected a scalar Python learning rate")
-        loss = self.backward(indices, weights)
         # The fused tensor-LR kernel requires FP32 rates even for doubles.
         # Keep the original Python scalar on the FP64 path.
-        if self.weights.dtype == torch.float64:
+        if not self._initialized or self.weights.dtype == torch.float64:
+            loss = self.backward(indices, weights)
             optimizer.step()
-        elif not self.updates:
-            optimizer.step()
-            self._capture_updates(group)
+            self._initialized = True
         else:
-            self.lr.fill_(rate)
-            self.updates[len(indices)].replay()
+            loss = self._backward(indices, weights, group)
+            self._update.replay()
         return loss
 
-    def _capture_updates(self, group):
+    def _capture_update(self, group):
         rate = group['lr']
-        saved = [p.grad for p in self.params]
         with torch.cuda.device(self.weights.device):
             stream = self._stream
             stream.wait_stream(torch.cuda.current_stream())
             try:
                 group['lr'] = self.lr
                 with torch.cuda.stream(stream):
-                    for size, (_, _, (_, _, grads)) in self.graphs.items():
-                        for p, g in zip(self.params, grads):
-                            p.grad = g
-                        graph = torch.cuda.CUDAGraph()
-                        graph.capture_begin()
-                        try:
-                            self.optimizer.step()
-                        finally:
-                            graph.capture_end()
-                        self.updates[size] = graph
+                    graph = torch.cuda.CUDAGraph()
+                    graph.capture_begin()
+                    try:
+                        self.optimizer.step()
+                    finally:
+                        graph.capture_end()
+                    self._update = graph
             finally:
                 torch.cuda.current_stream().wait_stream(stream)
                 group['lr'] = rate
-                for p, g in zip(self.params, saved):
-                    p.grad = g
+
+
+class LinearMtpGraph(_MtpGraph):
+    """Graph replay for LinearMtp with a fixed GPU dataset and EMA clipping."""
+
+    ops = mtpr_tt
+    cache_sites = False
+
+    def _parameters(self, model):
+        return (model.coeffs_tensor, model.linear_coeffs_tensor, model.type_bias_tensor), model.scaling
+
+
+class NNMtpGraph(_MtpGraph):
+    """Graph replay for NNMtp with a fixed GPU dataset and EMA clipping.
+
+    Call step(indices, weights, optimizer) with a dedicated fused capturable
+    AdamW, or backward(indices, weights) followed by an external update.
+    Each call replaces gradients. Recreate the graph when changing the model
+    configuration, data, or optimizer storage. Only single-stream training
+    in native units with all five parameters trainable is supported.
+    """
+
+    ops = nnmtp_tt
+
+    def _parameters(self, model):
+        self.cache_sites = model.coeffs_tensor.dtype == torch.float32 and model.chebyshev_size == 8
+        return (model.coeffs_tensor, model.w0_tensor, model.b0_tensor,
+                model.w1_tensor, model.type_bias_tensor), 1.0

@@ -50,3 +50,53 @@ build with level 20. For a reduced build add the matching argument,
 for example `--max-mtp-level 16`. The suite checks both losses, all
 five parameter gradients and TorchScript export. Level 16 also exercises
 a directional finite difference. Omit `--nnmtp` for the linear regression.
+
+## Replaying a GPU-resident training loop
+
+For a fixed, local-atom dataset, use `NNMtpGraph` in a single-GPU Python
+loop. Prepare the model's normalization and move the model and the full
+training set to the same device first. The example assumes at least 16
+frames and the field order returned by `ExtxyzDataset`.
+
+```python
+import torch
+from ai2pot.models.mtp.graph_training import NNMtpGraph
+
+model.train()
+model.use_tt = True
+batch_size = 16
+graph = NNMtpGraph(model, train_tensors, batch_size)
+optimizer = torch.optim.AdamW(model.parameters(), lr=0.001, weight_decay=0.,
+                              fused=True, capturable=True)
+for epoch in range(5):
+    order = torch.randperm(len(train_tensors[0]), device=train_tensors[0].device)
+    for indices in order.split(batch_size):
+        losses = graph.step(indices, (0.1, 50., 0.1), optimizer)
+        # Optionally advance a learning-rate scheduler here.
+```
+
+Each step gathers the selected frames, computes the gradient of the mean
+loss, checks its norm, applies EMA clipping and updates all five parameters.
+The returned per-frame losses are detached. Supply three weights even
+for EF (the third is ignored). They can change at each step. The full
+and final partial batch sizes have distinct captures. For a different
+optimizer call `graph.backward(indices, weights)` then `optimizer.step()`.
+The graph replaces gradients on every call and maintains its own clipping
+EMA. Do not accumulate gradients or clip a second time.
+
+Use native units and one stream. Keep the data, model configuration and
+storage fixed. Recreate the graph after replacing any of them. Use a
+dedicated single-group AdamW without hooks for `graph.step`. Only its
+Python scalar learning rate may vary. Initialize a fresh graph for each
+training run. Account for one-time capture time and extra GPU memory.
+Setting `use_tt=True` alone keeps normal eager or Lightning execution.
+
+With FP32 and eight Chebyshev terms, graph replay reuses a product schedule
+and saves moments, their adjoints and hidden activations until backward.
+Other TT configurations use the general kernels inside the graph. FP64
+uses an eager AdamW update to preserve scalar learning-rate precision.
+The graph path requires a matching build of the TT library.
+
+Run `python test/models/mtp/test_linear_mtp_graph.py --nnmtp` to compare
+losses, gradients, clipping, tail batches and optimizer updates. The
+`--max-mtp-level` option selects tests for smaller CUDA builds.

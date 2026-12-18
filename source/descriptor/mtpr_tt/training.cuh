@@ -92,14 +92,12 @@ struct Inputs {
     }
 };
 
-template<class Head, bool DeviceWeights = false>
-Results forward(TensorList x, int64_t moments, int64_t channels, int64_t cheb,
-                double scale, double rmax, double rmin,
-                double zmax, double factor, const Tensor& ck, const Tensor& dk,
-                double we, double wf, double wv, TensorList targets)
+template<class Head, bool DeviceWeights, bool SaveTraining>
+Results forward_impl(const Inputs& in, double zmax, double factor, const Tensor& ck, const Tensor& dk,
+                     double we, double wf, double wv, TensorList targets, Tensor schedule)
 {
-    Inputs in(x, moments, channels, cheb, scale, rmax, rmin, Head::MaxNeurons);
-    c10::cuda::CUDAGuard guard(x[R].device());
+    const auto x = in.x;
+    const auto cheb = in.cheb;
     const auto stream = c10::cuda::getCurrentCUDAStream();
     in.check(ck, 4*in.types*in.types);
     in.check(dk, 4*in.types*in.types);
@@ -121,16 +119,28 @@ Results forward(TensorList x, int64_t moments, int64_t channels, int64_t cheb,
     Tensor e = at::zeros({in.frames}, opts), f = at::zeros({in.frames, in.atoms, 3}, opts);
     Tensor v = at::zeros({in.frames, virial ? 9 : 0}, opts);
     Tensor loss = at::empty_like(e), stats = at::zeros({4}, opts);
-    Tensor schedule = at::empty({in.schedule_size}, x[Counts].options());
+    if constexpr (SaveTraining) in.check(schedule, in.schedule_size, true);
+    else schedule = at::empty({in.schedule_size}, x[Counts].options());
+    Tensor saved;
+    if constexpr (SaveTraining) {
+        TORCH_CHECK(x[R].scalar_type() == at::kFloat && cheb == 8,
+                    "cached NNMTP training requires FP32 and 8 Chebyshev terms");
+        saved = at::empty({in.frames, in.atoms, 2*in.moments + in.neurons}, opts);
+        const auto predict = virial ? Head::template predict_cached<true>
+                                    : Head::template predict_cached<false>;
+        predict(in, ck, dk, zmax, factor, schedule, e, f, v, stream, saved);
+    }
     AT_DISPATCH_FLOATING_TYPES(x[R].scalar_type(), "mtpr_tt_forward", [&] {
         using T = scalar_t;
-        auto launch = [&](auto with_v) {
-            const auto op = cheb == 8 ? Head::template predict<T, decltype(with_v)::value, 8>
-                                      : Head::template predict<T, decltype(with_v)::value, 0>;
-            op(in, ck, dk, zmax, factor, schedule, e, f, v, stream);
-        };
-        if (virial) launch(std::true_type{});
-        else launch(std::false_type{});
+        if constexpr (!SaveTraining) {
+            auto launch = [&](auto with_v) {
+                const auto op = cheb == 8 ? Head::template predict<T, decltype(with_v)::value, 8>
+                                          : Head::template predict<T, decltype(with_v)::value, 0>;
+                op(in, ck, dk, zmax, factor, schedule, e, f, v, stream);
+            };
+            if (virial) launch(std::true_type{});
+            else launch(std::false_type{});
+        }
         training_tt::residuals<T><<<in.frames, 256, 0, stream>>>(
             in.batch<T>(), T(we), T(wf), T(wv), targets[0].data_ptr<T>(), targets[1].data_ptr<T>(),
             virial ? targets[2].data_ptr<T>() : nullptr, e.data_ptr<T>(), f.data_ptr<T>(),
@@ -140,7 +150,19 @@ Results forward(TensorList x, int64_t moments, int64_t channels, int64_t cheb,
         training_tt::rmse<T><<<1, 1, 0, stream>>>(stats.data_ptr<T>(), in.frames);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     });
+    if constexpr (SaveTraining) return {loss, stats, e, f, v, schedule, saved};
     return {loss, stats, e, f, v, schedule};
+}
+
+template<class Head, bool DeviceWeights = false>
+Results forward(TensorList x, int64_t moments, int64_t channels, int64_t cheb,
+                double scale, double rmax, double rmin,
+                double zmax, double factor, const Tensor& ck, const Tensor& dk,
+                double we, double wf, double wv, TensorList targets)
+{
+    Inputs in(x, moments, channels, cheb, scale, rmax, rmin, Head::MaxNeurons);
+    c10::cuda::CUDAGuard guard(x[R].device());
+    return forward_impl<Head, DeviceWeights, false>(in, zmax, factor, ck, dk, we, wf, wv, targets, {});
 }
 
 template<class T, int Cheb, class Seed>
