@@ -3,10 +3,10 @@
 import torch
 
 from ai2pot.fromcc import mtpr_tt, nnmtp_tt
-from .._training_graph import _TrainingGraph
+from .._training_graph import _GraphLoss, _TrainingGraph
 
 
-class _MtpGraph(_TrainingGraph):
+class _MtpLoss(_GraphLoss):
     def _inputs(self, batch):
         m = self.model
         coeffs, weights, *hidden, bias = self.params
@@ -17,9 +17,7 @@ class _MtpGraph(_TrainingGraph):
         return inputs, config
 
 
-class LinearMtpGraph(_MtpGraph):
-    """Graph replay for LinearMtp with a fixed GPU dataset and EMA clipping."""
-
+class _LinearMtpLoss(_MtpLoss):
     ops = mtpr_tt
 
     def _parameters(self, model):
@@ -27,7 +25,22 @@ class LinearMtpGraph(_MtpGraph):
         return (model.coeffs_tensor, model.linear_coeffs_tensor, model.type_bias_tensor), model.scaling
 
 
-class NNMtpGraph(_MtpGraph):
+class _NNMtpLoss(_MtpLoss):
+    ops = nnmtp_tt
+
+    def _parameters(self, model):
+        self.cache_sites = model.coeffs_tensor.dtype == torch.float32 and model.chebyshev_size == 8
+        return (model.coeffs_tensor, model.w0_tensor, model.b0_tensor,
+                model.w1_tensor, model.type_bias_tensor), 1.0
+
+
+class LinearMtpGraph(_TrainingGraph):
+    """Graph replay for LinearMtp with a fixed GPU dataset and EMA clipping."""
+
+    loss_type = _LinearMtpLoss
+
+
+class NNMtpGraph(_TrainingGraph):
     """Graph replay for NNMtp with a fixed GPU dataset and EMA clipping.
 
     Call step(indices, weights, optimizer) with a dedicated fused capturable
@@ -37,9 +50,4 @@ class NNMtpGraph(_MtpGraph):
     in native units with all five parameters trainable is supported.
     """
 
-    ops = nnmtp_tt
-
-    def _parameters(self, model):
-        self.cache_sites = model.coeffs_tensor.dtype == torch.float32 and model.chebyshev_size == 8
-        return (model.coeffs_tensor, model.w0_tensor, model.b0_tensor,
-                model.w1_tensor, model.type_bias_tensor), 1.0
+    loss_type = _NNMtpLoss

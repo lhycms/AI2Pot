@@ -42,5 +42,8 @@ from ai2pot.models.potential_submodules import (
 
 from ai2pot.models.potential_train import (
     LitLinearMtp,
-    LitNep
+    LitNep,
+    LitNNMtp,
+    LitNnmtp,
+    LitPotentialBase
 )
