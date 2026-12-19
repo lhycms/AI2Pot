@@ -28,50 +28,41 @@ extern "C" {
 #endif
 
 /*
- * Rebuild the padded neighbour-vector tensor consumed by mtpr_rt.
- *
- *   d_rcs[center, j, :] = (x[neighbor_j] - x[center]) * conv_length
- *
- * Rows are indexed by the LAMMPS atom id (ilist[ii]) so that mtpr_rt can read
- * them through bilist/bnumneigh/bfirstneigh directly. Only j < numneigh[center]
- * entries are written; padding entries are never read by the model.
+ * Rebuild the model rows and scaled displacements from current positions.
+ * Only entries below d_numneigh[center] are valid. The candidate list
+ * remains intact until the next LAMMPS neighbour rebuild.
  */
-void ai2pot_rt_build_rcs_launcher(float *d_rcs,
-                                  const double *d_x,
-                                  const int *d_ilist,
-                                  const int *d_numneigh,
-                                  const int *d_firstneigh,
-                                  int nlocal,
-                                  int umax,
-                                  float conv_length,
-                                  cudaStream_t stream);
+void ai2pot_rt_compact_rcs_launcher(float *d_rcs,
+                                    int *d_numneigh,
+                                    int *d_firstneigh,
+                                    const double *d_x,
+                                    const int *d_ilist,
+                                    const int *d_candidate_counts,
+                                    const int *d_candidate_indices,
+                                    int nlocal,
+                                    int umax,
+                                    float conv_length,
+                                    float cutoff_norm,
+                                    cudaStream_t stream);
 
 /*
- * Convert a Kokkos-style CSR neighbour list into the padded mtpr_rt layout.
- *
- *   d_numneigh[ii], d_neighbors[ii*neigh_stride + j]
- *     -> d_bnumneigh[ilist[ii]], d_bfirstneigh[ilist[ii]*umax + j]
- *
- * Neighbours beyond rcut2 (the model cutoff, squared, in LAMMPS units) are
- * dropped; they never contribute. The closest min(n, 48) of the remaining
- * neighbours are placed first (distance order) to match the shared-memory
- * neighbour cache of the mtpr_rt kernel; the rest keep the LAMMPS order.
- * Unused padded slots are zeroed.
+ * Copy the complete Kokkos list (including skin) into padded candidate rows.
+ * Put the closest 48 first to favour the model's shared-memory cache.
+ * Both strides are in elements. Output rows are indexed by ilist[ii].
  */
-void ai2pot_rt_pack_neighbors_launcher(int *d_bilist,
-                                       int *d_bnumneigh,
-                                       int *d_bfirstneigh,
-                                       const int *d_ilist,
-                                       const int *d_numneigh,
-                                       const int *d_neighbors,
-                                       int atom_stride,
-                                       int neigh_stride,
-                                       const double *d_x,
-                                       int nlocal,
-                                       int umax,
-                                       int neighmask,
-                                       double rcut2,
-                                       cudaStream_t stream);
+void ai2pot_rt_pack_candidates_launcher(int *d_bilist,
+                                        int *d_bnumneigh,
+                                        int *d_bfirstneigh,
+                                        const int *d_ilist,
+                                        const int *d_numneigh,
+                                        const int *d_neighbors,
+                                        int atom_stride,
+                                        int neigh_stride,
+                                        const double *d_x,
+                                        int nlocal,
+                                        int umax,
+                                        int neighmask,
+                                        cudaStream_t stream);
 
 /*
  * Map LAMMPS 1-based atom types to model type indices for all local+ghost

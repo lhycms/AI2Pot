@@ -93,7 +93,10 @@ struct AI2PotRTEngine {
     bool fit_virial = false;
     std::vector<int> type_map_host;
 
-    // Padded LAMMPS neighbour tensors consumed by mtpr_rt.
+    // Keep the full Verlet list, including skin, across MD steps.
+    at::Tensor candidate_counts;
+    at::Tensor candidate_indices;
+    // Compact model inputs refreshed from the candidates every step.
     at::Tensor binum;
     at::Tensor bilist;
     at::Tensor bnumneigh;
@@ -319,6 +322,8 @@ void AI2PotRTEngine::allocate_tensors(int nlocal, int nall, int umax)
 
     binum = torch::zeros({1}, int_options);
     bilist = torch::zeros({1, nlocal}, int_options);
+    candidate_counts = torch::empty({1, nlocal}, int_options);
+    candidate_indices = torch::empty({1, nlocal, umax}, int_options);
     bnumneigh = torch::zeros({1, nlocal}, int_options);
     bfirstneigh = torch::zeros({1, nlocal, umax}, int_options);
     brcs = torch::zeros({1, nlocal, umax, 3}, float_options);
@@ -399,9 +404,9 @@ static void dump_packed_neighbors(AI2PotRTEngine *engine,
     if (!path || !*path)
         return;
 
-    auto num = engine->bnumneigh[0].to(torch::kCPU).contiguous();
+    auto num = engine->candidate_counts[0].to(torch::kCPU).contiguous();
     auto list = engine->bilist[0].to(torch::kCPU).contiguous();
-    auto first = engine->bfirstneigh[0].to(torch::kCPU).contiguous();
+    auto first = engine->candidate_indices[0].to(torch::kCPU).contiguous();
     auto types = engine->btypes[0].to(torch::kCPU).contiguous();
 
     FILE *fp = fopen(path, "w");
@@ -590,21 +595,19 @@ int ai2pot_rt_engine_pack_neighbors_device(AI2PotRTEngine *engine,
                    "copy bnghost", engine->last_error);
 
         if (nlocal > 0) {
-            const double rcut2 = engine->rmax * engine->rmax * (1.0 + 1e-7);
-            ai2pot_rt_pack_neighbors_launcher(engine->bilist.data_ptr<int>(),
-                                              engine->bnumneigh.data_ptr<int>(),
-                                              engine->bfirstneigh.data_ptr<int>(),
-                                              d_ilist,
-                                              d_numneigh,
-                                              d_neighbors,
-                                              atom_stride,
-                                              neigh_stride,
-                                              d_x,
-                                              nlocal,
-                                              umax,
-                                              neighmask,
-                                              rcut2,
-                                              stream);
+            ai2pot_rt_pack_candidates_launcher(engine->bilist.data_ptr<int>(),
+                                               engine->candidate_counts.data_ptr<int>(),
+                                               engine->candidate_indices.data_ptr<int>(),
+                                               d_ilist,
+                                               d_numneigh,
+                                               d_neighbors,
+                                               atom_stride,
+                                               neigh_stride,
+                                               d_x,
+                                               nlocal,
+                                               umax,
+                                               neighmask,
+                                               stream);
             cuda_check(cudaGetLastError(), "pack neighbors kernel", engine->last_error);
         }
         if (nall > 0) {
@@ -710,15 +713,16 @@ int ai2pot_rt_engine_compute_device(AI2PotRTEngine *engine,
 
         auto t0 = std::chrono::steady_clock::now();
 
-        ai2pot_rt_build_rcs_launcher(engine->brcs.data_ptr<float>(),
-                                     d_x,
-                                     engine->bilist.data_ptr<int>(),
-                                     engine->bnumneigh.data_ptr<int>(),
-                                     engine->bfirstneigh.data_ptr<int>(),
-                                     nlocal,
-                                     umax,
-                                     (float)engine->conv_length,
-                                     stream);
+        ai2pot_rt_compact_rcs_launcher(
+            engine->brcs.data_ptr<float>(),
+            engine->bnumneigh.data_ptr<int>(),
+            engine->bfirstneigh.data_ptr<int>(),
+            d_x,
+            engine->bilist.data_ptr<int>(),
+            engine->candidate_counts.data_ptr<int>(),
+            engine->candidate_indices.data_ptr<int>(),
+            nlocal, umax, (float)engine->conv_length,
+            (float)std::max(engine->rmax_norm, engine->zbl_rmax_norm), stream);
         cuda_check(cudaGetLastError(), "build rcs kernel", engine->last_error);
 
         auto tq = std::chrono::steady_clock::now();

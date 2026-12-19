@@ -19,7 +19,7 @@
 
 
 import glob
-from typing import List, Dict, Optional
+from typing import List, Dict, Optional, Union
 
 import numpy as np
 from pymatgen.core import Structure
@@ -228,3 +228,70 @@ class ExtxyzDataset(Dataset):
             torch.tensor(nblist_info[5], dtype=torch.int32, device=device).view(1, -1),
             torch.tensor(nblist_info[6], dtype=torch.int32, device=device).view(1,)
         ]
+
+
+class ExtxyzUsettDataset(ExtxyzDataset):
+    """Build the fixed-width samples once and keep them on one CUDA device.
+
+    Each field is a contiguous tensor with the frame index as its first
+    dimension. Individual samples are views of the cache. Treat them as
+    read-only. Use a DataLoader with num_workers=0 and pin_memory=False.
+    """
+
+    def __init__(self,
+                 filename: str,
+                 rcut: float,
+                 umax_num_neigh_atoms: int = 200,
+                 pbc_xyz: Optional[List[bool]] = None,
+                 sort: bool = False,
+                 torch_float_dtype: torch.dtype = torch.float64,
+                 has_virial: bool = False,
+                 type_map: Optional[List[int]] = None,
+                 *,
+                 device: Optional[Union[str, torch.device]] = None):
+        target = torch.device("cuda" if device is None else device)
+        if target.type != "cuda" or not torch.cuda.is_available():
+            raise RuntimeError("ExtxyzUsettDataset requires CUDA. Use ExtxyzDataset for CPU data.")
+        if umax_num_neigh_atoms <= 0:
+            raise ValueError("umax_num_neigh_atoms must be positive")
+        if pbc_xyz is not None and len(pbc_xyz) != 3:
+            raise ValueError("pbc_xyz must contain three flags")
+        super().__init__(filename, float(rcut), umax_num_neigh_atoms,
+                         list(pbc_xyz) if pbc_xyz is not None else [True] * 3,
+                         sort, torch_float_dtype, has_virial, type_map)
+        if not self.atoms_list:
+            raise ValueError(f"No structures in {filename}")
+        self._fields = self._preload(target)
+        self.device = self._fields[0].device
+
+    def _preload(self, device):
+        # Use the original sample builder for padding, type mapping, labels
+        # and the user's exact neighbor capacity. Never resize to the maximum
+        # observed degree or stack the entire dataset a second time on GPU.
+        build = super().__getitem__
+        first = build(0)
+        fields = [torch.empty((len(self), *t.shape), dtype=t.dtype, device=device)
+                  for t in first]
+        sample_bytes = sum(t.numel() * t.element_size() for t in first)
+        # Bound temporary host storage while grouping small tensor transfers.
+        chunk = max(1, (16 * 1024**2) // sample_bytes)
+        for start in range(0, len(self), chunk):
+            stop = min(start + chunk, len(self))
+            rows = []
+            for index in range(start, stop):
+                row = first if index == 0 else build(index)
+                if len(row) != len(fields):
+                    raise ValueError(f"Inconsistent labels in frame {index} of the dataset")
+                rows.append(row)
+            for dest, column in zip(fields, zip(*rows)):
+                dest[start:stop].copy_(torch.stack(column), non_blocking=True)
+        torch.cuda.current_stream(device).synchronize()
+        return fields
+
+    @property
+    def cache_bytes(self) -> int:
+        """Bytes occupied by the cached fields, excluding allocator overhead."""
+        return sum(t.numel() * t.element_size() for t in self._fields)
+
+    def __getitem__(self, index: int):
+        return [field[index] for field in self._fields]

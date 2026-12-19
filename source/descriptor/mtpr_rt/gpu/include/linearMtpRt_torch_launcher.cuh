@@ -159,7 +159,10 @@ void rt_launch_impl(
     // 1. Build degree/power schedule and CSR (one block)
     const size_t schedule_smem = (size_t)(alpha_moments_count + block_size + 1)
                                  * sizeof(int);
-    build_schedule_rt_kernel<<<1, block_size, schedule_smem>>>(
+    const bool compact = std::is_same<CoordType, float>::value
+                         && alpha_moments_count >= 128 && alpha_moments_count <= 1024;
+    mtp_schedule::build_schedule_rt_kernel<RT_POLY_DEGREE><<<1, block_size, schedule_smem>>>(
+        compact,
         alpha_moments_count,
         alpha_index_basic_count,
         alpha_index_times_count,

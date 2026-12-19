@@ -26,9 +26,16 @@ from torch.optim.optimizer import Optimizer
 from ai2pot.models.mtp.linear_mtp import LinearMtp
 from ai2pot.models.mtp.nn_mtp import NNMtp
 from ai2pot.models.nep.nep import Nep
+from ai2pot.models._training_graph import _BatchReplay
+from ai2pot.models.mtp.graph_training import _LinearMtpLoss, _NNMtpLoss
+from ai2pot.models.nep.graph_training import _NepLoss
 
 
 class LitPotentialBase(L.LightningModule):
+    """Shared Lightning loop with opt-in TT, CUDA graph replay and fused AdamW."""
+
+    _graph_loss_type = None
+
     def __init__(
             self,
             type_map: List[int],
@@ -47,7 +54,10 @@ class LitPotentialBase(L.LightningModule):
             v_wgt_start: float = 0.1,
             v_wgt_end: float = 0.1,
             max_clip_norm: float = 10.0,
-            weight_decay: float = 0.0):
+            weight_decay: float = 0.0,
+            use_tt: bool = False,
+            use_cuda_graph: bool = False,
+            fused_optimizer: bool = False):
         super(LitPotentialBase, self).__init__()
 
         self.type_map: List[int] = type_map
@@ -58,6 +68,12 @@ class LitPotentialBase(L.LightningModule):
         self.zbl_cks_list: List[float] = zbl_cks_list
         self.zbl_dks_list: List[float] = zbl_dks_list
 
+        if use_cuda_graph and not use_tt:
+            raise ValueError("use_cuda_graph=True requires use_tt=True")
+        self.use_tt = use_tt
+        self.use_cuda_graph = use_cuda_graph
+        self.fused_optimizer = fused_optimizer
+        self._batch_replay = None
         self.model: nn.Module = None
         
         self.lr_start: float = lr_start
@@ -86,46 +102,31 @@ class LitPotentialBase(L.LightningModule):
         return [e_wgt, f_wgt, v_wgt]
     
         
+    def on_fit_start(self):
+        self._batch_replay = None
+        if self.use_cuda_graph and (self.device.type != "cuda" or self.trainer.world_size != 1):
+            raise ValueError("use_cuda_graph=True requires a single CUDA device")
+
+    def teardown(self, stage):
+        self._batch_replay = None
+
+    def _training_loss(self, batch, weights):
+        count = 3 if self.model.fit_virial else 2
+        if len(batch) != 7 + count:
+            raise ValueError("Training targets must match fit_virial")
+        if self.use_cuda_graph:
+            if self._batch_replay is None:
+                self._batch_replay = _BatchReplay(self._graph_loss_type(self.model))
+            return self._batch_replay(batch, weights)
+        loss, *stats = self.model(*weights[:count], *batch[7:], *batch[:7])
+        return loss.mean(), *stats
+
     def training_step(self, batch_data, batch_idx):
         e_wgt, f_wgt, v_wgt = self.get_efv_wgts()
-        if (self.model.fit_virial):
-            binum, bilist, bnumneigh, bfirstneigh, brcs, btypes, bnghost, betot_dft_tensor, bforce_dft_tensor, bvirial_dft_tensor = batch_data
-            bmse_tensor, e_rmse_tensor, f_rmse_tensor, v_rmse_tensor = self.model(
-                e_wgt,
-                f_wgt,
-                v_wgt,
-                betot_dft_tensor,
-                bforce_dft_tensor,
-                bvirial_dft_tensor,
-                binum,
-                bilist,
-                bnumneigh,
-                bfirstneigh,
-                brcs,
-                btypes,
-                bnghost)
-            bmse_tensor: torch.Tensor
-            e_rmse_tensor: torch.Tensor
-            f_rmse_tensor: torch.Tensor
-            v_rmse_tensor: torch.Tensor
-        else:
-            binum, bilist, bnumneigh, bfirstneigh, brcs, btypes, bnghost, betot_dft_tensor, bforce_dft_tensor = batch_data
-            bmse_tensor, e_rmse_tensor, f_rmse_tensor = self.model(
-                e_wgt,
-                f_wgt,
-                betot_dft_tensor,
-                bforce_dft_tensor,
-                binum,
-                bilist,
-                bnumneigh,
-                bfirstneigh,
-                brcs,
-                btypes,
-                bnghost)
-            bmse_tensor: torch.Tensor
-            e_rmse_tensor: torch.Tensor
-            f_rmse_tensor: torch.Tensor      
-        mean_bmse_tensor: torch.Tensor = bmse_tensor.mean()
+        mean_bmse_tensor, e_rmse_tensor, f_rmse_tensor, *virial = self._training_loss(
+            batch_data, (e_wgt, f_wgt, v_wgt))
+        if self.model.fit_virial:
+            v_rmse_tensor, = virial
 
         ### Log ###
         self.log("train/mse", mean_bmse_tensor,
@@ -356,7 +357,8 @@ class LitPotentialBase(L.LightningModule):
                                                              lr=self.lr_start,
                                                              betas=(0.9, 0.999),
                                                              eps=1e-8,
-                                                             weight_decay=self.weight_decay)
+                                                             weight_decay=self.weight_decay,
+                                                             fused=True if self.fused_optimizer else None)
 
         
         # Warmup
@@ -389,6 +391,8 @@ class LitPotentialBase(L.LightningModule):
 
 
 class LitLinearMtp(LitPotentialBase):
+    _graph_loss_type = _LinearMtpLoss
+
     def __init__(
             self,
             type_map: List[int],
@@ -411,7 +415,10 @@ class LitLinearMtp(LitPotentialBase):
             v_wgt_start: float = 0.1,
             v_wgt_end: float = 0.1,
             max_clip_norm: float = 10.0,
-            weight_decay: float = 0.0):
+            weight_decay: float = 0.0,
+            use_tt: bool = False,
+            use_cuda_graph: bool = False,
+            fused_optimizer: bool = False):
         super().__init__(
             type_map=type_map,
             umax_num_neigh_atoms=umax_num_neigh_atoms,
@@ -429,7 +436,10 @@ class LitLinearMtp(LitPotentialBase):
             v_wgt_start=v_wgt_start,
             v_wgt_end=v_wgt_end,
             max_clip_norm=max_clip_norm,
-            weight_decay=weight_decay)
+            weight_decay=weight_decay,
+            use_tt=use_tt,
+            use_cuda_graph=use_cuda_graph,
+            fused_optimizer=fused_optimizer)
         
         self.model: nn.Module = LinearMtp(
             type_map=type_map,
@@ -442,7 +452,8 @@ class LitLinearMtp(LitPotentialBase):
             zbl_rmax=zbl_rmax,
             zbl_typewise_factor=zbl_typewise_factor,
             zbl_cks_list=zbl_cks_list,
-            zbl_dks_list=zbl_dks_list)
+            zbl_dks_list=zbl_dks_list,
+            use_tt=use_tt)
         
         self.register_buffer("conv_energy_tensor", self.model.conv_energy_tensor)
         self.register_buffer("conv_length_tensor", self.model.conv_length_tensor)
@@ -451,6 +462,8 @@ class LitLinearMtp(LitPotentialBase):
 
 
 class LitNep(LitPotentialBase):
+    _graph_loss_type = _NepLoss
+
     def __init__(
             self,
             type_map: List[int],
@@ -476,7 +489,10 @@ class LitNep(LitPotentialBase):
             v_wgt_start: float = 0.1,
             v_wgt_end: float = 0.1,
             max_clip_norm: float = 10.0,
-            weight_decay: float = 0.0):
+            weight_decay: float = 0.0,
+            use_tt: bool = False,
+            use_cuda_graph: bool = False,
+            fused_optimizer: bool = False):
         super().__init__(
             type_map=type_map,
             umax_num_neigh_atoms=umax_num_neigh_atoms,
@@ -494,7 +510,10 @@ class LitNep(LitPotentialBase):
             v_wgt_start=v_wgt_start,
             v_wgt_end=v_wgt_end,
             max_clip_norm=max_clip_norm,
-            weight_decay=weight_decay)
+            weight_decay=weight_decay,
+            use_tt=use_tt,
+            use_cuda_graph=use_cuda_graph,
+            fused_optimizer=fused_optimizer)
 
         self.model: nn.Module = Nep(
             type_map=type_map,
@@ -510,7 +529,8 @@ class LitNep(LitPotentialBase):
             zbl_rmax=zbl_rmax,
             zbl_typewise_factor=zbl_typewise_factor,
             zbl_cks_list=zbl_cks_list,
-            zbl_dks_list=zbl_dks_list)
+            zbl_dks_list=zbl_dks_list,
+            use_tt=use_tt)
         
         self.register_buffer("conv_energy_tensor", self.model.conv_energy_tensor)
         self.register_buffer("conv_length_tensor", self.model.conv_length_tensor)
@@ -519,6 +539,8 @@ class LitNep(LitPotentialBase):
 
 
 class LitNNMtp(LitPotentialBase):
+    _graph_loss_type = _NNMtpLoss
+
     def __init__(
             self,
             type_map: List[int],
@@ -542,7 +564,10 @@ class LitNNMtp(LitPotentialBase):
             v_wgt_start: float = 0.1,
             v_wgt_end: float = 0.1,
             max_clip_norm: float = 10.0,
-            weight_decay: float = 0.0):
+            weight_decay: float = 0.0,
+            use_tt: bool = False,
+            use_cuda_graph: bool = False,
+            fused_optimizer: bool = False):
         super().__init__(
             type_map=type_map,
             umax_num_neigh_atoms=umax_num_neigh_atoms,
@@ -560,7 +585,10 @@ class LitNNMtp(LitPotentialBase):
             v_wgt_start=v_wgt_start,
             v_wgt_end=v_wgt_end,
             max_clip_norm=max_clip_norm,
-            weight_decay=weight_decay)
+            weight_decay=weight_decay,
+            use_tt=use_tt,
+            use_cuda_graph=use_cuda_graph,
+            fused_optimizer=fused_optimizer)
         
         self.model: nn.Module = NNMtp(
             type_map=type_map,
@@ -574,10 +602,14 @@ class LitNNMtp(LitPotentialBase):
             zbl_rmax=zbl_rmax,
             zbl_typewise_factor=zbl_typewise_factor,
             zbl_cks_list=zbl_cks_list,
-            zbl_dks_list=zbl_dks_list)
+            zbl_dks_list=zbl_dks_list,
+            use_tt=use_tt)
         
         self.register_buffer("conv_energy_tensor", self.model.conv_energy_tensor)
         self.register_buffer("conv_length_tensor", self.model.conv_length_tensor)
         
         self.save_hyperparameters()
-    
+
+
+# Alternate spelling for callers using the LitNnmtp name.
+LitNnmtp = LitNNMtp

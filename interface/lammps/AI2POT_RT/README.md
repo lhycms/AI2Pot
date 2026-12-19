@@ -26,12 +26,15 @@ What it does:
 
 - requests a full Kokkos device neighbor list (`REQ_FULL` +
   `set_kokkos_device`);
-- converts the Kokkos CSR list into the padded mtpr_rt layout (closest 48
-  neighbors first) only when LAMMPS rebuilds its list, using the explicit
-  atom/neighbor strides so either Kokkos memory layout works;
-- rebuilds the padded relative-coordinate tensor on the device every step and
-  calls the mtpr_rt CUDA operator directly (no TorchScript dispatch, no
-  per-step normalization allocation);
+- copies the full Kokkos list, including the Verlet skin, at each LAMMPS
+  rebuild. Explicit atom and neighbor strides support both Kokkos layouts.
+  The closest 48 neighbors are placed first for cache locality.
+- filters candidates using current coordinates on the device every step,
+  compacting neighbor indices and scaled relative coordinates together.
+  The model applies its own exact cutoff. Neighbors entering range between
+  rebuilds are included without a new LAMMPS neighbor search.
+- calls the model CUDA operator directly without TorchScript dispatch or
+  per-step normalization allocation.
 - adds model forces into the Kokkos device force array.
 
 `AI2POT-MTP`, `AI2POT-NNMTP` and `AI2POT-NEP` TorchScript models are supported
@@ -39,6 +42,20 @@ What it does:
 automatically on the model type). A CUDA device is required, and the LAMMPS
 pair itself does not include torch headers. All torch code lives in
 `libai2pot_rt_lammps.so`.
+
+## Neighbor reuse and numerical correctness
+
+**MTP, NNMTP and NEP share the same neighbor list.** Discarding skin
+neighbors at rebuild time can silently corrupt energies, forces and virials.
+An atom outside the cutoff at rebuild can move inside it before the next
+rebuild. Preserve the full candidate list throughout its lifetime. Never
+use the previous step's compacted list as the next step's candidates.
+
+When optimizing this path, run the [cutoff crossing test](../../../source/descriptor/mtpr_rt/tests/test_lammps_skin.py)
+and continuous MD with normal list reuse for all three models. Compare the
+live energies, forces and six virial components against `ai2pot` evaluated
+on the same saved coordinates. Rebuilding the RT list for every frame can
+hide the error, even if all single-frame comparisons pass.
 
 ## Ghost forces (newton off)
 

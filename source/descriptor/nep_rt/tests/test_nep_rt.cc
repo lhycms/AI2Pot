@@ -406,3 +406,24 @@ TEST(NepRtTest, EFVWideAngularFloat)
     run_efv_case<float>(6, 4, 4, 8, 30, 2, 1e-4, 1e-5, false,
                         0, 0, 0, 4.0, 5.0);
 }
+
+TEST(NepRtTest, EFVMixedCutoffsAcrossCacheBoundary)
+{
+    // 12 channels span several blocks' worth of work. Exercise both cached
+    // and tail neighbours, including entries outside each physical cutoff.
+    run_efv_case<float>(7, 5, 4, 8, 30, 3, 1e-4, 1e-5, false,
+                        72, 72, 65, 4.0, 3.0);
+}
+
+TEST(NepRtTest, EFVUnevenChannelsDouble)
+{
+    // Non-warp-aligned channel counts and the generic Chebyshev path.
+    run_efv_case<double>(5, 4, 3, 9, 30, 3, 1e-9, 1e-11, false,
+                         40, 40, 33, 3.5, 4.5);
+}
+
+TEST(NepRtTest, FirstOrderHarmonicsAndPartialNeuronTile)
+{
+    // B00 is implicit for the derivatives of the three linear harmonics.
+    run_efv_case<double>(5, 3, 1, 8, 33, 2, 1e-9, 1e-11, false);
+}

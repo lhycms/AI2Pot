@@ -21,6 +21,7 @@
 #ifndef AI2POT_MTPR_RT_KERNELS_CUH
 #define AI2POT_MTPR_RT_KERNELS_CUH
 #include <cuda_runtime.h>
+#include "mtpSchedule.cuh"
 #include <device_launch_parameters.h>
 #include <math.h>
 #include <stdio.h>
@@ -33,14 +34,11 @@ namespace mtpr_rt {
 // 1. Compile-time limits (MAX_MTP_LEVEL <= 20 => max exponent sum = 8)
 constexpr int RT_KMAX = 9;        // exponent powers 0 .. 8
 constexpr int RT_MAX_CHEBYSHEV_SIZE = 20;
-// 40 cached neighbours fit six blocks per SM (with the 1 KiB driver block
-// overhead); the model cutoff removes the remaining neighbours anyway, and
-// the pair sorts the nearest neighbours first.
 constexpr int RT_CACHE_NEIGHBORS = 40;
-constexpr int RT_BLOCK_SIZE = 256;
-constexpr int RT_MIN_BLOCKS = 6;
-constexpr int RT_SCHEDULE_EXTRA = 2;   // [max_degree, max_exponent_sum]
-constexpr int RT_SCHEDULE_PASSES = 8;
+constexpr int RT_BLOCK_SIZE = 192;
+constexpr int RT_MIN_BLOCKS = 8;
+// Highest Cartesian degree in the specialized level-18 basis.
+constexpr int RT_POLY_DEGREE = 7;
 
 // Phase-disable macros are for profiling only; keep all phases enabled by default.
 #ifndef RT_SKIP_ENERGY
@@ -81,11 +79,11 @@ void rt_find_switch_func(CoordType& val,
         val = (CoordType)0.0;
         der2r = (CoordType)0.0;
     } else if (distance_ij <= rmax) {
-        val = uu2 * uu * (-(CoordType)6.0 * uu2 + (CoordType)15.0 * uu - (CoordType)10.0)
-              + (CoordType)1.0;
-        der2r = (uu2 * uu2 * (-(CoordType)30.0)
-                 + uu2 * uu * (CoordType)60.0
-                 - uu2 * (CoordType)30.0) / (rmax - rmin);
+        // Factor the quintic and its derivative to avoid cancellation
+        // near the cutoff, where both approach zero.
+        const CoordType t = (CoordType)1.0 - uu;
+        val = t * t * t * ((CoordType)1.0 + (CoordType)3.0 * uu + (CoordType)6.0 * uu2);
+        der2r = -(CoordType)30.0 * uu2 * t * t / (rmax - rmin);
     } else {
         val = (CoordType)0.0;
         der2r = (CoordType)0.0;
@@ -139,180 +137,7 @@ void rt_find_rq_chebyshev(CoordType* vals,
 }
 
 
-// 2. Build per-model schedule
-//    layout (int32):
-//      [0] max_degree, [1] max_exponent_sum,
-//      deg (M)  forward offsets (M+1)  [align16] forward packed entries (4T)
-//      forward cursors (M)  backward offsets (M+1)  [align16] backward packed
-//      entries (8T)  backward cursors (M)
-//    Forward entry: (a, b, c, 0)  => mom[d] += c * mom[a] * mom[b]
-//    Backward entry: (d, c, other, 0) => dmom[target] += dmom[d] * c * mom[other]
-static __device__
-void rt_scan_offsets_rt(int* off,
-                        int num,
-                        int* s_chunk)
-{
-    const int tid = threadIdx.x;
-    const int bdim = blockDim.x;
-    const int chunk = (num + bdim - 1) / bdim;
-    const int start = tid * chunk;
-    const int end = min(start + chunk, num);
-
-    int run = 0;
-    for (int i=start; i<end; i++) {
-        int tmp = off[i];
-        off[i] = run;
-        run += tmp;
-    }
-    s_chunk[tid] = run;
-    __syncthreads();
-
-    if (tid == 0) {
-        int acc = 0;
-        for (int i=0; i<bdim; i++) {
-            int tmp = s_chunk[i];
-            s_chunk[i] = acc;
-            acc += tmp;
-        }
-        s_chunk[bdim] = acc;
-    }
-    __syncthreads();
-
-    int base = s_chunk[tid];
-    for (int i=start; i<end; i++)
-        off[i] += base;
-
-    if (tid == 0)
-        off[num] = s_chunk[bdim];
-    __syncthreads();
-}
-
-
-__global__
-void build_schedule_rt_kernel(
-    int alpha_moments_count,
-    int alpha_index_basic_count,
-    int alpha_index_times_count,
-    const int (*alpha_index_basic)[4],
-    const int (*alpha_index_times)[4],
-    int* schedule)
-{
-    extern __shared__ int smem_prep[];
-    int* s_deg = smem_prep;
-    int* s_chunk = s_deg + alpha_moments_count;
-
-    int p = RT_SCHEDULE_EXTRA;
-    int* deg = schedule + p;
-    p += alpha_moments_count;
-    int* fwd_off = schedule + p;
-    p += alpha_moments_count + 1;
-    p = (p + 3) & ~3;
-    int4* fwd_packed = (int4*)(schedule + p);
-    p += 4 * alpha_index_times_count;
-    int* fwd_cur = schedule + p;
-    p += alpha_moments_count;
-    int* bwd_off = schedule + p;
-    p += alpha_moments_count + 1;
-    p = (p + 3) & ~3;
-    int4* bwd_packed = (int4*)(schedule + p);
-    p += 8 * alpha_index_times_count;
-    int* bwd_cur = schedule + p;
-    p += alpha_moments_count;
-
-    const int tid = threadIdx.x;
-    const int bdim = blockDim.x;
-
-    for (int i=tid; i<alpha_moments_count; i+=bdim) {
-        s_deg[i] = (i < alpha_index_basic_count) ? 1 : 0;
-        fwd_off[i] = 0;
-        bwd_off[i] = 0;
-    }
-    if (tid == 0) {
-        fwd_off[alpha_moments_count] = 0;
-        bwd_off[alpha_moments_count] = 0;
-    }
-    __syncthreads();
-
-    for (int pass=0; pass<RT_SCHEDULE_PASSES; pass++) {
-        for (int t=tid; t<alpha_index_times_count; t+=bdim) {
-            int a = alpha_index_times[t][0];
-            int b = alpha_index_times[t][1];
-            int d = alpha_index_times[t][3];
-            if (s_deg[d] == 0 && s_deg[a] > 0 && s_deg[b] > 0)
-                s_deg[d] = s_deg[a] + s_deg[b];
-        }
-        __syncthreads();
-    }
-
-    __shared__ int s_max_deg;
-    __shared__ int s_max_exp;
-    if (tid == 0) {
-        s_max_deg = 1;
-        s_max_exp = 0;
-    }
-    __syncthreads();
-
-    for (int i=tid; i<alpha_moments_count; i+=bdim) {
-        int tmp_deg = s_deg[i] > 0 ? s_deg[i] : 1;
-        atomicMax(&s_max_deg, tmp_deg);
-        deg[i] = tmp_deg;
-    }
-    for (int i=tid; i<alpha_index_basic_count; i+=bdim) {
-        int tmp_k = alpha_index_basic[i][1] + alpha_index_basic[i][2] + alpha_index_basic[i][3];
-        atomicMax(&s_max_exp, tmp_k);
-    }
-    __syncthreads();
-
-    // CSR counts
-    for (int t=tid; t<alpha_index_times_count; t+=bdim) {
-        int a = alpha_index_times[t][0];
-        int b = alpha_index_times[t][1];
-        int d = alpha_index_times[t][3];
-        atomicAdd(&fwd_off[d], 1);
-        atomicAdd(&bwd_off[a], 1);
-        atomicAdd(&bwd_off[b], 1);
-    }
-    __syncthreads();
-
-    rt_scan_offsets_rt(fwd_off, alpha_moments_count, s_chunk);
-    rt_scan_offsets_rt(bwd_off, alpha_moments_count, s_chunk);
-
-    // Forward scatter: packed (a, b, c)
-    for (int i=tid; i<alpha_moments_count; i+=bdim)
-        fwd_cur[i] = fwd_off[i];
-    __syncthreads();
-    for (int t=tid; t<alpha_index_times_count; t+=bdim) {
-        int a = alpha_index_times[t][0];
-        int b = alpha_index_times[t][1];
-        int c = alpha_index_times[t][2];
-        int d = alpha_index_times[t][3];
-        int pos = atomicAdd(&fwd_cur[d], 1);
-        fwd_packed[pos] = make_int4(a, b, c, 0);
-    }
-    __syncthreads();
-
-    // Backward scatter: packed (d, c, other)
-    for (int i=tid; i<alpha_moments_count; i+=bdim)
-        bwd_cur[i] = bwd_off[i];
-    __syncthreads();
-    for (int t=tid; t<alpha_index_times_count; t+=bdim) {
-        int a = alpha_index_times[t][0];
-        int b = alpha_index_times[t][1];
-        int c = alpha_index_times[t][2];
-        int d = alpha_index_times[t][3];
-        int pos_a = atomicAdd(&bwd_cur[a], 1);
-        bwd_packed[pos_a] = make_int4(d, c, b, 0);
-        int pos_b = atomicAdd(&bwd_cur[b], 1);
-        bwd_packed[pos_b] = make_int4(d, c, a, 0);
-    }
-    __syncthreads();
-
-    if (tid == 0) {
-        schedule[0] = s_max_deg;
-        schedule[1] = s_max_exp;
-    }
-}
-
+// 2. Shared product schedule is defined in mtpSchedule.cuh.
 
 // 3.1. Dense-neighbor helpers (no local arrays; used only for neighbors
 //      beyond the shared cache).
@@ -483,7 +308,7 @@ void rt_zbl_phi(CoordType& phi,
 
 // 4. EF/EFV kernel: one CUDA block per atom
 //    CHEB_SIZE > 0 specializes the hot loops for a compile-time chebyshev size.
-template <typename CoordType, bool WITH_VIRIAL, int CHEB_SIZE>
+template <typename CoordType, bool WITH_VIRIAL, int CHEB_SIZE, bool SaveTraining = false>
 __global__ __launch_bounds__(RT_BLOCK_SIZE, RT_MIN_BLOCKS)
 void find_efv_rt_kernel(
     CoordType* betot_ptr,
@@ -522,7 +347,7 @@ void find_efv_rt_kernel(
     CoordType zbl_typewise_factor,
     const CoordType* zbl_cks,
     const CoordType* zbl_dks,
-    const int* schedule)
+    const int* schedule, CoordType* saved = nullptr)
 {
     extern __shared__ char smem_raw[];
 
@@ -558,8 +383,7 @@ void find_efv_rt_kernel(
     CoordType* s_red = s_dist + cache_n;
     CoordType* s_fcenter = s_red + nwarps;
     CoordType* s_virial = s_fcenter + 3;
-    // The EF kernel does not allocate the 9 virial floats; this keeps its
-    // shared footprint at 16 KiB so six blocks fit per SM.
+    // Only EFV allocates the nine virial entries.
     int* s_type = (int*)(WITH_VIRIAL ? (s_virial + 9) : (s_fcenter + 3));
     int* s_basic = s_type + cache_n;
 
@@ -596,72 +420,8 @@ void find_efv_rt_kernel(
 #endif
     __syncthreads();
 
-    // 4.4. Cache neighbor geometry/radial terms
-    const int num_cached = min(snumneigh, cache_n);
-#if !RT_SKIP_CACHE
-    for (int n=tid; n<num_cached; n+=bdim) {
-        const CoordType v0 = srcs[n][0];
-        const CoordType v1 = srcs[n][1];
-        const CoordType v2 = srcs[n][2];
-        const CoordType dist = sqrt(v0*v0 + v1*v1 + v2*v2);
-
-        s_vec[n*3 + 0] = v0;
-        s_vec[n*3 + 1] = v1;
-        s_vec[n*3 + 2] = v2;
-        s_dist[n] = dist;
-
-        // Neighbours outside the model cutoff are never used; the energy and
-        // force phases skip them via s_dist, so skip the expensive cache
-        // terms here as well.
-        if (dist > rmax)
-            continue;
-
-        CoordType* invdp = s_invdp + n * RT_KMAX;
-        CoordType* cp = s_cp + n * RT_KMAX * 3;
-        const CoordType inv = (CoordType)1.0 / dist;
-        invdp[0] = (CoordType)1.0;
-        for (int kk=1; kk<RT_KMAX; kk++)
-            invdp[kk] = invdp[kk-1] * inv;
-        CoordType px = (CoordType)1.0;
-        CoordType py = (CoordType)1.0;
-        CoordType pz = (CoordType)1.0;
-        for (int kk=0; kk<RT_KMAX; kk++) {
-            cp[kk*3 + 0] = px;
-            cp[kk*3 + 1] = py;
-            cp[kk*3 + 2] = pz;
-            px *= v0;
-            py *= v1;
-            pz *= v2;
-        }
-
-        const int type_outer = types[sfirstneigh[n]];
-        s_type[n] = type_outer;
-        const CoordType* coeff_base = coeffs
-            + (type_central * ntypes + type_outer) * nmus * cheb;
-
-        CoordType* S_row = s_S + n * nmus;
-        CoordType* D_row = s_D + n * nmus;
-        for (int mu=0; mu<nmus; mu++) {
-            S_row[mu] = (CoordType)0.0;
-            D_row[mu] = (CoordType)0.0;
-        }
-        for (int xi=0; xi<cheb; xi++) {
-            CoordType ch;
-            CoordType dch;
-            rt_cheb_single<CoordType>(ch, dch, xi, rmax, rmin, dist);
-            for (int mu=0; mu<nmus; mu++) {
-                const CoordType cf = coeff_base[mu*cheb + xi] * scaling;
-                S_row[mu] += cf * ch;
-                D_row[mu] += cf * dch;
-            }
-        }
-    }
-#endif
-
-    // 4.4b. ZBL short-range correction (fused; same definition as the
+    // 4.4. ZBL short-range correction (fused; same definition as the
     //       standalone correction module, evaluated in scaled units).
-    //       It does not depend on the cached radial terms, so it runs before
-    //       the barrier below to overlap with the (sparse) cache phase.
     if (zbl_rmax > (CoordType)0.0) {
         const int Zi = type_map[type_central];
         for (int n=tid; n<snumneigh; n+=bdim) {
@@ -720,20 +480,109 @@ void find_efv_rt_kernel(
     }
     __syncthreads();
 
-    // 4.5. Basic moments
-#if !RT_SKIP_ENERGY
-    for (int i=tid; i<alpha_index_basic_count; i+=bdim) {
-        const int packed_basic = s_basic[i];
-        const int mu = packed_basic & 0xFF;
-        const int ex0 = (packed_basic >> 8) & 0xF;
-        const int ex1 = (packed_basic >> 12) & 0xF;
-        const int ex2 = (packed_basic >> 16) & 0xF;
-        const int k = ex0 + ex1 + ex2;
+    // Reuse the same shared memory for successive neighbour tiles.
+    // The reverse pass consumes the last tile first, so short rows
+    // only evaluate geometry and radial channels once.
+    auto fill_tile = [&](int start, int num_cached) {
+    #if !RT_SKIP_CACHE
+        for (int n=tid; n<num_cached; n+=bdim) {
+            const CoordType v0 = srcs[start+n][0];
+            const CoordType v1 = srcs[start+n][1];
+            const CoordType v2 = srcs[start+n][2];
+            const CoordType dist = sqrt(v0*v0 + v1*v1 + v2*v2);
 
-        CoordType acc = (CoordType)0.0;
+            s_vec[n*3 + 0] = v0;
+            s_vec[n*3 + 1] = v1;
+            s_vec[n*3 + 2] = v2;
+            s_dist[n] = dist;
 
-        for (int n=0; n<snumneigh; n++) {
-            if (n < cache_n) {
+            // Neighbours outside the model cutoff are never used; the energy and
+            // force phases skip them via s_dist, so skip the expensive cache
+            // terms here as well.
+            if (dist > rmax)
+                continue;
+
+            CoordType* invdp = s_invdp + n * RT_KMAX;
+            CoordType* cp = s_cp + n * RT_KMAX * 3;
+            const CoordType inv = (CoordType)1.0 / dist;
+            invdp[0] = (CoordType)1.0;
+            for (int kk=1; kk<RT_KMAX; kk++)
+                invdp[kk] = invdp[kk-1] * inv;
+            CoordType px = (CoordType)1.0;
+            CoordType py = (CoordType)1.0;
+            CoordType pz = (CoordType)1.0;
+            for (int kk=0; kk<RT_KMAX; kk++) {
+                cp[kk*3 + 0] = px;
+                cp[kk*3 + 1] = py;
+                cp[kk*3 + 2] = pz;
+                px *= v0;
+                py *= v1;
+                pz *= v2;
+            }
+
+            const int type_outer = types[sfirstneigh[start+n]];
+            s_type[n] = type_outer;
+        }
+
+        // Both stages must use the same rounded distance at the cutoff.
+        // Recomputing it can leave a channel unwritten when FMA contraction
+        // differs between the geometry and radial loops.
+        __syncthreads();
+        for (int q=tid; q<num_cached*nmus; q+=bdim) {
+            const int n = q % num_cached;
+            const int mu = q / num_cached;
+            const CoordType dist = s_dist[n];
+            if (dist > rmax)
+                continue;
+            const int outer = s_type[n];
+            const CoordType* coeff = coeffs + ((type_central*ntypes + outer)*nmus + mu)*cheb;
+            CoordType sw, ds;
+            rt_find_switch_func(sw, ds, rmax, rmin, dist);
+            const CoordType u = (2*dist - (rmax+rmin)) / (rmax-rmin);
+            const CoordType du = (CoordType)2 / (rmax-rmin);
+            CoordType v0 = 1, v1 = u, d0 = 0, d1 = 1;
+            CoordType sum = 0, deriv = 0;
+            for (int xi=0; xi<cheb; ++xi) {
+                if (xi >= 2) {
+                    const CoordType v = 2*u*v1 - v0;
+                    const CoordType d = 2*v1 + 2*u*d1 - d0;
+                    v0 = v1;
+                    v1 = v;
+                    d0 = d1;
+                    d1 = d;
+                }
+                const CoordType value = xi == 0 ? v0 : v1;
+                const CoordType dv = xi == 0 ? d0 : d1;
+                const CoordType weight = coeff[xi] * scaling;
+                sum += weight * (sw * value);
+                deriv += weight * (ds * value + sw * dv * du);
+            }
+            s_S[n*nmus + mu] = sum;
+            s_D[n*nmus + mu] = deriv;
+        }
+    #endif
+    };
+
+    int start = 0;
+    int num_cached = min(snumneigh, cache_n);
+    for (;;) {
+        fill_tile(start, num_cached);
+        __syncthreads();
+
+        // 4.5. Basic moments
+    #if !RT_SKIP_ENERGY
+        for (int i=tid; i<alpha_index_basic_count; i+=bdim) {
+            const int packed_basic = s_basic[i];
+            const int mu = packed_basic & 0xFF;
+            const int ex0 = (packed_basic >> 8) & 0xF;
+            const int ex1 = (packed_basic >> 12) & 0xF;
+            const int ex2 = (packed_basic >> 16) & 0xF;
+            const int k = ex0 + ex1 + ex2;
+
+            CoordType acc = start ? s_mom[i] : CoordType(0);
+
+            #pragma unroll 4
+            for (int n=0; n<num_cached; ++n) {
                 const CoordType dist = s_dist[n];
                 if (dist > rmax)
                     continue;
@@ -741,7 +590,9 @@ void find_efv_rt_kernel(
                 const CoordType powk = s_invdp[n * RT_KMAX + k];
                 const CoordType mult0 = cp_p[ex0*3 + 0] * cp_p[ex1*3 + 1] * cp_p[ex2*3 + 2];
                 acc += s_S[n*nmus + mu] * mult0 * powk;
-            } else {
+            }
+            // Only use the uncached fallback if no shared tile fits.
+            for (int n=0; !cache_n && n<snumneigh; ++n) {
                 const CoordType v0 = srcs[n][0];
                 const CoordType v1 = srcs[n][1];
                 const CoordType v2 = srcs[n][2];
@@ -762,49 +613,21 @@ void find_efv_rt_kernel(
                 }
                 acc += s_mu * mult0 * powk;
             }
-        }
 
-        s_mom[i] = acc;
-    }
-#endif
-    __syncthreads();
-
-    // 4.6. Forward moment chain (level by level, CSR gather)
-    const int max_deg = schedule[0];
-    const int* d_deg = schedule + RT_SCHEDULE_EXTRA;
-    const int* fwd_off = d_deg + alpha_moments_count;
-    int fwd_packed_pos = RT_SCHEDULE_EXTRA + alpha_moments_count
-                         + alpha_moments_count + 1;
-    fwd_packed_pos = (fwd_packed_pos + 3) & ~3;
-    const int4* fwd_packed = (const int4*)(schedule + fwd_packed_pos);
-    const int* fwd_cur = schedule + fwd_packed_pos + 4 * alpha_index_times_count;
-    const int* bwd_off = fwd_cur + alpha_moments_count;
-    int bwd_packed_pos = (int)(bwd_off - schedule) + alpha_moments_count + 1;
-    bwd_packed_pos = (bwd_packed_pos + 3) & ~3;
-    const int4* bwd_packed = (const int4*)(schedule + bwd_packed_pos);
-#if !RT_SKIP_CHAIN
-    for (int level=2; level<=max_deg; level++) {
-        for (int m=tid; m<alpha_moments_count; m+=bdim) {
-            if (d_deg[m] != level)
-                continue;
-            CoordType val = (CoordType)0.0;
-            const int jstart = fwd_off[m];
-            const int jend = fwd_off[m+1];
-            int j = jstart;
-            for (; j+1<jend; j+=2) {
-                const int4 e0 = __ldg(&fwd_packed[j]);
-                const int4 e1 = __ldg(&fwd_packed[j+1]);
-                val += (CoordType)e0.z * s_mom[e0.x] * s_mom[e0.y]
-                       + (CoordType)e1.z * s_mom[e1.x] * s_mom[e1.y];
-            }
-            if (j < jend) {
-                const int4 e0 = __ldg(&fwd_packed[j]);
-                val += (CoordType)e0.z * s_mom[e0.x] * s_mom[e0.y];
-            }
-            s_mom[m] = val;
+            s_mom[i] = acc;
         }
+    #endif
         __syncthreads();
+        if (!cache_n || start + num_cached == snumneigh)
+            break;
+        start += num_cached;
+        num_cached = min(snumneigh - start, cache_n);
     }
+
+    // 4.6. Forward moment chain
+#if !RT_SKIP_CHAIN
+    mtp_schedule::apply<false>(schedule, alpha_moments_count, alpha_index_times_count,
+                               s_mom, s_dmom);
 #endif
 
     // 4.7. Energy and seed of the reverse chain
@@ -835,223 +658,186 @@ void find_efv_rt_kernel(
     }
 #endif
 
-    // 4.8. Backward moment chain (level by level, CSR gather)
+    // 4.8. Backward moment chain
 #if !RT_SKIP_CHAIN
-    for (int level=max_deg; level>=1; level--) {
-        for (int m=tid; m<alpha_moments_count; m+=bdim) {
-            if (d_deg[m] != level)
-                continue;
-            CoordType val = s_dmom[m];
-            const int jstart = bwd_off[m];
-            const int jend = bwd_off[m+1];
-            int j = jstart;
-            for (; j+1<jend; j+=2) {
-                const int4 e0 = __ldg(&bwd_packed[j]);
-                const int4 e1 = __ldg(&bwd_packed[j+1]);
-                val += s_dmom[e0.x] * (CoordType)e0.y * s_mom[e0.z]
-                       + s_dmom[e1.x] * (CoordType)e1.y * s_mom[e1.z];
-            }
-            if (j < jend) {
-                const int4 e0 = __ldg(&bwd_packed[j]);
-                val += s_dmom[e0.x] * (CoordType)e0.y * s_mom[e0.z];
-            }
-            s_dmom[m] = val;
-        }
-        __syncthreads();
-    }
+    mtp_schedule::apply<true>(schedule, alpha_moments_count, alpha_index_times_count,
+                               s_mom, s_dmom);
 #endif
+
+    // Persist both moment arrays for the mixed derivative of the TT loss.
+    // Index by the physical atom, including for non-identity ilists.
+    if constexpr (SaveTraining) {
+        const size_t site = size_t(istruct)*natoms_pad + center;
+        CoordType* dst = saved + site*2*alpha_moments_count;
+        for (int i = tid; i < 2*alpha_moments_count; i += bdim)
+            dst[i] = s_mom[i];
+    }
 
     // 4.9. Forces and virial
 #if !RT_SKIP_FORCE
-    for (int n=warp; n<snumneigh; n+=nwarps) {
-        CoordType vec[3];
-        CoordType dist;
-        int type_outer;
-
-        if (n < cache_n) {
-            dist = s_dist[n];
-            if (dist > rmax)
-                continue;
-            vec[0] = s_vec[n*3 + 0];
-            vec[1] = s_vec[n*3 + 1];
-            vec[2] = s_vec[n*3 + 2];
-            type_outer = s_type[n];
-        } else {
-            vec[0] = srcs[n][0];
-            vec[1] = srcs[n][1];
-            vec[2] = srcs[n][2];
-            dist = sqrt(vec[0]*vec[0] + vec[1]*vec[1] + vec[2]*vec[2]);
-            if (dist > rmax)
-                continue;
-            type_outer = types[sfirstneigh[n]];
+    for (;;) {
+        int first_generic = 0;
+        if constexpr (std::is_same<CoordType, float>::value && CHEB_SIZE == 8) {
+            static_assert(RT_BLOCK_SIZE % 32 == 0);
+            if (nmus == 5 && (schedule[1] & mtp_schedule::ORDERED)) {
+                mtp_polynomial::cached_forces<RT_POLY_DEGREE, RT_KMAX, RT_BLOCK_SIZE/32, WITH_VIRIAL>(
+                    num_cached, nmus, rmax, s_dist, s_vec, s_invdp, s_S, s_D,
+                    s_dmom, s_cp, sfirstneigh+start, force, s_fcenter, s_virial);
+                first_generic = num_cached;
+            }
         }
+        for (int n=first_generic+warp; n<(cache_n ? num_cached : snumneigh); n+=nwarps) {
+            CoordType vec[3];
+            CoordType dist;
+            int type_outer;
 
-        const CoordType inv_dist = (CoordType)1.0 / dist;
-        const CoordType vs0 = vec[0] * inv_dist;
-        const CoordType vs1 = vec[1] * inv_dist;
-        const CoordType vs2 = vec[2] * inv_dist;
-        CoordType f0 = (CoordType)0.0;
-        CoordType f1 = (CoordType)0.0;
-        CoordType f2 = (CoordType)0.0;
+            if (n < cache_n) {
+                dist = s_dist[n];
+                if (dist > rmax)
+                    continue;
+                vec[0] = s_vec[n*3 + 0];
+                vec[1] = s_vec[n*3 + 1];
+                vec[2] = s_vec[n*3 + 2];
+                type_outer = s_type[n];
+            } else {
+                vec[0] = srcs[n][0];
+                vec[1] = srcs[n][1];
+                vec[2] = srcs[n][2];
+                dist = sqrt(vec[0]*vec[0] + vec[1]*vec[1] + vec[2]*vec[2]);
+                if (dist > rmax)
+                    continue;
+                type_outer = types[sfirstneigh[start+n]];
+            }
 
-        if (n < cache_n) {
-            const CoordType* invdp_p = s_invdp + n * RT_KMAX;
-            const CoordType* cp_p = s_cp + n * RT_KMAX * 3;
+            const CoordType inv_dist = (CoordType)1.0 / dist;
+            const CoordType vs0 = vec[0] * inv_dist;
+            const CoordType vs1 = vec[1] * inv_dist;
+            const CoordType vs2 = vec[2] * inv_dist;
+            CoordType f0 = (CoordType)0.0;
+            CoordType f1 = (CoordType)0.0;
+            CoordType f2 = (CoordType)0.0;
 
-            const bool zero_x = fabs((double)vec[0]) < 1e-12;
-            const bool zero_y = fabs((double)vec[1]) < 1e-12;
-            const bool zero_z = fabs((double)vec[2]) < 1e-12;
-            CoordType h1 = (CoordType)0.0;
-            CoordType hk = (CoordType)0.0;
-            CoordType sx = (CoordType)0.0;
-            CoordType sy = (CoordType)0.0;
-            CoordType sz = (CoordType)0.0;
-            CoordType cx = (CoordType)0.0;
-            CoordType cy = (CoordType)0.0;
-            CoordType cz = (CoordType)0.0;
-            for (int i=lane; i<alpha_index_basic_count; i+=32) {
-                const CoordType dmom = s_dmom[i];
-                const int packed_basic = s_basic[i];
-                const int mu = packed_basic & 0xFF;
-                const int ex0 = (packed_basic >> 8) & 0xF;
-                const int ex1 = (packed_basic >> 12) & 0xF;
-                const int ex2 = (packed_basic >> 16) & 0xF;
-                const int k = ex0 + ex1 + ex2;
+            if (n < cache_n) {
+                const CoordType* invdp_p = s_invdp + n * RT_KMAX;
+                const CoordType* cp_p = s_cp + n * RT_KMAX * 3;
 
-                const CoordType powk = invdp_p[k];
-                const CoordType mult0 = cp_p[ex0*3 + 0] * cp_p[ex1*3 + 1] * cp_p[ex2*3 + 2];
-                const CoordType w = s_S[n*nmus + mu];
-                const CoordType dw = s_D[n*nmus + mu];
-                const CoordType Mval = mult0 * powk;
-                const CoordType c2 = dmom * w * Mval;
+                // Differentiate the Cartesian monomial directly. A zero
+                // exponent multiplies the clamped power by zero. No component
+                // division or special reduction is needed for axis-aligned bonds.
+                CoordType radial = 0;
+                CoordType ax = 0, ay = 0, az = 0;
+                for (int i=lane; i<alpha_index_basic_count; i+=32) {
+                    const CoordType dmom = s_dmom[i];
+                    const int packed_basic = s_basic[i];
+                    const int mu = packed_basic & 0xFF;
+                    const int ex0 = (packed_basic >> 8) & 0xF;
+                    const int ex1 = (packed_basic >> 12) & 0xF;
+                    const int ex2 = (packed_basic >> 16) & 0xF;
+                    const int k = ex0 + ex1 + ex2;
 
-                h1 += dmom * dw * Mval;
-                hk += c2 * (CoordType)k;
-                sx += c2 * (CoordType)ex0;
-                sy += c2 * (CoordType)ex1;
-                sz += c2 * (CoordType)ex2;
+                    const CoordType powk = invdp_p[k];
+                    const CoordType mult0 = cp_p[ex0*3 + 0] * cp_p[ex1*3 + 1] * cp_p[ex2*3 + 2];
+                    const CoordType w = s_S[n*nmus + mu];
+                    const CoordType dw = s_D[n*nmus + mu];
+                    const CoordType Mval = mult0 * powk;
 
-                // Direct derivative terms for axes whose coordinate is zero
-                // (the S_axis / vec_axis form is singular there).
-                if (zero_x && (ex0 != 0)) {
-                    const CoordType Bd = (CoordType)ex0 * cp_p[(ex0-1)*3 + 0]
-                                         * cp_p[ex1*3 + 1] * cp_p[ex2*3 + 2];
-                    cx += dmom * w * powk * Bd;
+                    radial += dmom * Mval * (dw - w * k * inv_dist);
+                    const CoordType fac = dmom * w * powk;
+                    const CoordType x = cp_p[ex0*3], y = cp_p[ex1*3+1], z = cp_p[ex2*3+2];
+                    ax += fac * ex0 * cp_p[max(0,ex0-1)*3] * y * z;
+                    ay += fac * ex1 * x * cp_p[max(0,ex1-1)*3+1] * z;
+                    az += fac * ex2 * x * y * cp_p[max(0,ex2-1)*3+2];
                 }
-                if (zero_y && (ex1 != 0)) {
-                    const CoordType Bd = (CoordType)ex1 * cp_p[ex0*3 + 0]
-                                         * cp_p[(ex1-1)*3 + 1] * cp_p[ex2*3 + 2];
-                    cy += dmom * w * powk * Bd;
-                }
-                if (zero_z && (ex2 != 0)) {
-                    const CoordType Bd = (CoordType)ex2 * cp_p[ex0*3 + 0]
-                                         * cp_p[ex1*3 + 1] * cp_p[(ex2-1)*3 + 2];
-                    cz += dmom * w * powk * Bd;
+                f0 = ax + vs0 * radial;
+                f1 = ay + vs1 * radial;
+                f2 = az + vs2 * radial;
+            } else {
+                const int type_outer_dense = type_outer;
+                for (int i=lane; i<alpha_index_basic_count; i+=32) {
+                    const CoordType dmom = s_dmom[i];
+                    const int packed_basic = s_basic[i];
+                    const int mu = packed_basic & 0xFF;
+                    const int ex0 = (packed_basic >> 8) & 0xF;
+                    const int ex1 = (packed_basic >> 12) & 0xF;
+                    const int ex2 = (packed_basic >> 16) & 0xF;
+                    const int k = ex0 + ex1 + ex2;
+
+                    const CoordType mult0 = rt_powi(vec[0], ex0)
+                                            * rt_powi(vec[1], ex1)
+                                            * rt_powi(vec[2], ex2);
+                    const CoordType powk = rt_powi(inv_dist, k);
+                    const CoordType Mval = mult0 * powk;
+
+                    const CoordType Bd0 = (ex0 != 0)
+                        ? (CoordType)ex0 * rt_powi(vec[0], ex0-1) * rt_powi(vec[1], ex1) * rt_powi(vec[2], ex2)
+                        : (CoordType)0.0;
+                    const CoordType Bd1 = (ex1 != 0)
+                        ? (CoordType)ex1 * rt_powi(vec[0], ex0) * rt_powi(vec[1], ex1-1) * rt_powi(vec[2], ex2)
+                        : (CoordType)0.0;
+                    const CoordType Bd2 = (ex2 != 0)
+                        ? (CoordType)ex2 * rt_powi(vec[0], ex0) * rt_powi(vec[1], ex1) * rt_powi(vec[2], ex2-1)
+                        : (CoordType)0.0;
+
+                    const CoordType ck = -(CoordType)k * powk * inv_dist * inv_dist;
+                    const CoordType P0 = Bd0 * powk + mult0 * ck * vec[0];
+                    const CoordType P1 = Bd1 * powk + mult0 * ck * vec[1];
+                    const CoordType P2 = Bd2 * powk + mult0 * ck * vec[2];
+
+                    const CoordType* c_mu = coeffs
+                        + ((type_central * ntypes + type_outer_dense) * nmus + mu) * cheb;
+                    CoordType S_mu = (CoordType)0.0;
+                    CoordType D_mu = (CoordType)0.0;
+                    for (int xi=0; xi<cheb; xi++) {
+                        CoordType ch;
+                        CoordType dch;
+                        rt_cheb_single<CoordType>(ch, dch, xi, rmax, rmin, dist);
+                        const CoordType cf = c_mu[xi] * scaling;
+                        S_mu += cf * ch;
+                        D_mu += cf * dch;
+                    }
+
+                    f0 += dmom * (D_mu * vs0 * Mval + S_mu * P0);
+                    f1 += dmom * (D_mu * vs1 * Mval + S_mu * P1);
+                    f2 += dmom * (D_mu * vs2 * Mval + S_mu * P2);
                 }
             }
 
             for (int offset=16; offset>0; offset>>=1) {
-                h1 += __shfl_down_sync(0xffffffff, h1, offset);
-                hk += __shfl_down_sync(0xffffffff, hk, offset);
-                sx += __shfl_down_sync(0xffffffff, sx, offset);
-                sy += __shfl_down_sync(0xffffffff, sy, offset);
-                sz += __shfl_down_sync(0xffffffff, sz, offset);
-                cx += __shfl_down_sync(0xffffffff, cx, offset);
-                cy += __shfl_down_sync(0xffffffff, cy, offset);
-                cz += __shfl_down_sync(0xffffffff, cz, offset);
+                f0 += __shfl_down_sync(0xffffffff, f0, offset);
+                f1 += __shfl_down_sync(0xffffffff, f1, offset);
+                f2 += __shfl_down_sync(0xffffffff, f2, offset);
             }
 
             if (lane == 0) {
-                const CoordType inv2 = inv_dist * inv_dist;
-                const CoordType fx = vs0 * h1 - vec[0] * inv2 * hk
-                                     + (zero_x ? cx : sx / vec[0]);
-                const CoordType fy = vs1 * h1 - vec[1] * inv2 * hk
-                                     + (zero_y ? cy : sy / vec[1]);
-                const CoordType fz = vs2 * h1 - vec[2] * inv2 * hk
-                                     + (zero_z ? cz : sz / vec[2]);
-                f0 = fx;
-                f1 = fy;
-                f2 = fz;
-            }
-                } else {
-            const int type_outer_dense = type_outer;
-            for (int i=lane; i<alpha_index_basic_count; i+=32) {
-                const CoordType dmom = s_dmom[i];
-                const int packed_basic = s_basic[i];
-                const int mu = packed_basic & 0xFF;
-                const int ex0 = (packed_basic >> 8) & 0xF;
-                const int ex1 = (packed_basic >> 12) & 0xF;
-                const int ex2 = (packed_basic >> 16) & 0xF;
-                const int k = ex0 + ex1 + ex2;
+                const int neigh_idx = sfirstneigh[start+n];
 
-                const CoordType mult0 = rt_powi(vec[0], ex0)
-                                        * rt_powi(vec[1], ex1)
-                                        * rt_powi(vec[2], ex2);
-                const CoordType powk = rt_powi(inv_dist, k);
-                const CoordType Mval = mult0 * powk;
+                atomicAdd(&s_fcenter[0], f0);
+                atomicAdd(&s_fcenter[1], f1);
+                atomicAdd(&s_fcenter[2], f2);
+                atomicAdd(&force[neigh_idx][0], -f0);
+                atomicAdd(&force[neigh_idx][1], -f1);
+                atomicAdd(&force[neigh_idx][2], -f2);
 
-                const CoordType Bd0 = (ex0 != 0)
-                    ? (CoordType)ex0 * rt_powi(vec[0], ex0-1) * rt_powi(vec[1], ex1) * rt_powi(vec[2], ex2)
-                    : (CoordType)0.0;
-                const CoordType Bd1 = (ex1 != 0)
-                    ? (CoordType)ex1 * rt_powi(vec[0], ex0) * rt_powi(vec[1], ex1-1) * rt_powi(vec[2], ex2)
-                    : (CoordType)0.0;
-                const CoordType Bd2 = (ex2 != 0)
-                    ? (CoordType)ex2 * rt_powi(vec[0], ex0) * rt_powi(vec[1], ex1) * rt_powi(vec[2], ex2-1)
-                    : (CoordType)0.0;
-
-                const CoordType ck = -(CoordType)k * powk * inv_dist * inv_dist;
-                const CoordType P0 = Bd0 * powk + mult0 * ck * vec[0];
-                const CoordType P1 = Bd1 * powk + mult0 * ck * vec[1];
-                const CoordType P2 = Bd2 * powk + mult0 * ck * vec[2];
-
-                const CoordType* c_mu = coeffs
-                    + ((type_central * ntypes + type_outer_dense) * nmus + mu) * cheb;
-                CoordType S_mu = (CoordType)0.0;
-                CoordType D_mu = (CoordType)0.0;
-                for (int xi=0; xi<cheb; xi++) {
-                    CoordType ch;
-                    CoordType dch;
-                    rt_cheb_single<CoordType>(ch, dch, xi, rmax, rmin, dist);
-                    const CoordType cf = c_mu[xi] * scaling;
-                    S_mu += cf * ch;
-                    D_mu += cf * dch;
+                if (WITH_VIRIAL) {
+                    atomicAdd(&s_virial[0], -f0 * vec[0]);
+                    atomicAdd(&s_virial[1], -f0 * vec[1]);
+                    atomicAdd(&s_virial[2], -f0 * vec[2]);
+                    atomicAdd(&s_virial[3], -f1 * vec[0]);
+                    atomicAdd(&s_virial[4], -f1 * vec[1]);
+                    atomicAdd(&s_virial[5], -f1 * vec[2]);
+                    atomicAdd(&s_virial[6], -f2 * vec[0]);
+                    atomicAdd(&s_virial[7], -f2 * vec[1]);
+                    atomicAdd(&s_virial[8], -f2 * vec[2]);
                 }
-
-                f0 += dmom * (D_mu * vs0 * Mval + S_mu * P0);
-                f1 += dmom * (D_mu * vs1 * Mval + S_mu * P1);
-                f2 += dmom * (D_mu * vs2 * Mval + S_mu * P2);
             }
         }
-
-        for (int offset=16; offset>0; offset>>=1) {
-            f0 += __shfl_down_sync(0xffffffff, f0, offset);
-            f1 += __shfl_down_sync(0xffffffff, f1, offset);
-            f2 += __shfl_down_sync(0xffffffff, f2, offset);
-        }
-
-        if (lane == 0) {
-            const int neigh_idx = sfirstneigh[n];
-
-            atomicAdd(&s_fcenter[0], f0);
-            atomicAdd(&s_fcenter[1], f1);
-            atomicAdd(&s_fcenter[2], f2);
-            atomicAdd(&force[neigh_idx][0], -f0);
-            atomicAdd(&force[neigh_idx][1], -f1);
-            atomicAdd(&force[neigh_idx][2], -f2);
-
-            if (WITH_VIRIAL) {
-                atomicAdd(&s_virial[0], -f0 * vec[0]);
-                atomicAdd(&s_virial[1], -f0 * vec[1]);
-                atomicAdd(&s_virial[2], -f0 * vec[2]);
-                atomicAdd(&s_virial[3], -f1 * vec[0]);
-                atomicAdd(&s_virial[4], -f1 * vec[1]);
-                atomicAdd(&s_virial[5], -f1 * vec[2]);
-                atomicAdd(&s_virial[6], -f2 * vec[0]);
-                atomicAdd(&s_virial[7], -f2 * vec[1]);
-                atomicAdd(&s_virial[8], -f2 * vec[2]);
-            }
-        }
+        if (start == 0)
+            break;
+        __syncthreads();  // All partial forces have left the power cache.
+        start -= cache_n;
+        num_cached = cache_n;
+        fill_tile(start, num_cached);
+        __syncthreads();
     }
 #endif
 
