@@ -53,7 +53,8 @@ class _TrainingGraph:
     def trim_neighbors(self):
         return self.cache_sites
 
-    def __init__(self, model, dataset, batch_size, *, capture_stream=None):
+    def __init__(self, model, dataset, batch_size, *, capture_stream=None, max_clip_norm=10.,
+                 collect_metrics=False, defer_grad_check=False):
         self._loss = self.loss_type(model)
         self.params = self._loss.params
         self.weights = self._loss.weights
@@ -78,6 +79,15 @@ class _TrainingGraph:
         # Keep captured allocations alive even if the caller moves the module.
         self._storage = tuple(x.detach() for x in (*self.params, *model.buffers(), *self.data))
         self.ema = p.new_full((), float('nan'))
+        self.max_clip_norm = float(max_clip_norm)
+        # Fused AdamW consumes a device-side overflow flag. Keep it sticky
+        # until the caller checks it, so a bad batch blocks subsequent updates.
+        self.found_inf = p.new_zeros(()) if defer_grad_check and p.dtype == torch.float32 else None
+        self.metrics = None
+        if collect_metrics:
+            self.totals = p.new_zeros(6 + int(model.fit_virial))
+            self.last_metrics = torch.empty_like(self.totals)
+            self.metrics = self.totals[:-3]
         self.graphs = {}
         self._update = None
         self._initialized = False
@@ -104,6 +114,8 @@ class _TrainingGraph:
                         graph.capture_end()
                     self.graphs[size] = graph, index, outputs
                 self.ema.fill_(float('nan'))
+                if self.found_inf is not None:
+                    self.found_inf.zero_()
             torch.cuda.current_stream().wait_stream(stream)
 
     @torch.no_grad()
@@ -121,16 +133,25 @@ class _TrainingGraph:
 
     @torch.no_grad()
     def _run(self, index):
-        loss, _, grads = self._loss_grad(index)
+        loss, stats, grads = self._loss_grad(index)
         norm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(grads)))
         torch._foreach_mul_(grads, (1e10 / (norm + 1e-6)).clamp_max(1.))
         self.ema.copy_(torch.where(self.ema.isnan(), norm, .9*self.ema + .1*norm))
         clipped_norm = torch.linalg.vector_norm(torch.stack(torch._foreach_norm(grads)))
-        torch._foreach_mul_(grads, (self.ema.clamp_max(10.) / (clipped_norm + 1e-6)).clamp_max(1.))
+        threshold = self.ema.clamp_max(self.max_clip_norm)
+        torch._foreach_mul_(grads, (threshold / (clipped_norm + 1e-6)).clamp_max(1.))
+        if self.metrics is not None:
+            # One fixed buffer across full/tail captures. Transfer only when logging.
+            torch.cat((loss.mean().view(1), stats.flatten()[:len(self.metrics)-1],
+                       norm.view(1), self.ema.view(1), threshold.view(1)), out=self.last_metrics)
+            self.totals.add_(self.last_metrics, alpha=len(index))
         if self._shared_grads is not None:
             torch._foreach_copy_(self._shared_grads, grads)
             grads = self._shared_grads
-        return loss, norm.isfinite(), grads
+        finite = norm.isfinite()
+        if self.found_inf is not None:
+            self.found_inf.masked_fill_(~finite, 1.)
+        return loss, finite, grads
 
     def backward(self, indices, weights):
         """Use CUDA int64 frame indices and three E/F/V weights. Return detached losses."""
@@ -158,7 +179,7 @@ class _TrainingGraph:
             self.lr.fill_(update_group['lr'])
             if self._update is None:
                 self._capture_update(update_group)
-        if not finite.item():
+        if (self.found_inf is None or update_group is None) and not finite.item():
             raise RuntimeError("Non-finite TT gradient norm")
         return result
 
@@ -201,6 +222,8 @@ class _TrainingGraph:
             stream.wait_stream(torch.cuda.current_stream())
             try:
                 group['lr'] = self.lr
+                if self.found_inf is not None:
+                    self.optimizer.found_inf = self.found_inf
                 with torch.cuda.stream(stream):
                     graph = torch.cuda.CUDAGraph()
                     graph.capture_begin()
@@ -212,6 +235,8 @@ class _TrainingGraph:
             finally:
                 torch.cuda.current_stream().wait_stream(stream)
                 group['lr'] = rate
+                if self.found_inf is not None:
+                    del self.optimizer.found_inf
 
 
 class _MeanLoss(torch.autograd.Function):

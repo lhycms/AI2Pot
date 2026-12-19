@@ -61,13 +61,15 @@ import gst
 
 
 
-# 4. Register Torch opeartors
+# 4. Register Torch operators. Lightning can enable NVML-based checks.
+# Probe once for this import, not once per shared library.
+_LOAD_CUDA = not IS_DARWIN and torch.cuda.is_available()
 if not IS_DARWIN:
     ### Part 2.1. fituils
     fitutils_lib_dir:str = os.path.join(ai2pot_lib_dir, "descriptor", "fitutils") if os.getenv("AI2POT_PATH") else ai2pot_lib_dir
     fitutils_bind_cpu_so_path: str = os.path.join(fitutils_lib_dir, "libfitutils_bind_cpu.so")
     torch.ops.load_library(fitutils_bind_cpu_so_path)
-    if torch.cuda.is_available():
+    if _LOAD_CUDA:
         fitutils_bind_cuda_so_path = os.path.join(fitutils_lib_dir, "libfitutils_bind_cuda.so")
         torch.ops.load_library(fitutils_bind_cuda_so_path)
     # name
@@ -88,7 +90,7 @@ if not IS_DARWIN:
     mtpr_lib_dir:str = os.path.join(ai2pot_lib_dir, "descriptor", "mtpr") if os.getenv("AI2POT_PATH") else ai2pot_lib_dir
     mtpr_bind_cpu_so_path: str = os.path.join(mtpr_lib_dir, "libmtpr_bind_cpu.so")
     torch.ops.load_library(mtpr_bind_cpu_so_path)
-    if torch.cuda.is_available():
+    if _LOAD_CUDA:
         mtpr_bind_cuda_so_path: str = os.path.join(mtpr_lib_dir, "libmtpr_bind_cuda.so")
         torch.ops.load_library(mtpr_bind_cuda_so_path)
     # name
@@ -110,7 +112,7 @@ if not IS_DARWIN:
     nnmtp_lib_dir:str = os.path.join(ai2pot_lib_dir, "descriptor", "nnmtp") if os.getenv("AI2POT_PATH") else ai2pot_lib_dir
     nnmtp_bind_so_path: str = os.path.join(nnmtp_lib_dir, "libnnmtp_bind_cpu.so")
     torch.ops.load_library(nnmtp_bind_so_path)
-    if torch.cuda.is_available():
+    if _LOAD_CUDA:
         nnmtp_bind_cuda_so_path: str = os.path.join(nnmtp_lib_dir, "libnnmtp_bind_cuda.so")
         torch.ops.load_library(nnmtp_bind_cuda_so_path)
     # name
@@ -128,7 +130,7 @@ if not IS_DARWIN:
     nep_lib_dir:str = os.path.join(ai2pot_lib_dir, "descriptor", "nep") if os.getenv("AI2POT_PATH") else ai2pot_lib_dir
     nep_bind_cpu_so_path: str = os.path.join(nep_lib_dir, "libnep_bind_cpu.so")
     torch.ops.load_library(nep_bind_cpu_so_path)
-    if torch.cuda.is_available():
+    if _LOAD_CUDA:
         nep_bind_cuda_so_path: str = os.path.join(nep_lib_dir, "libnep_bind_cuda.so")
         torch.ops.load_library(nep_bind_cuda_so_path)
     # name
@@ -206,7 +208,7 @@ else:
 # 5. mtpr_rt (optional, CUDA-only)
 mtpr_rt_lib_dir:str = os.path.join(ai2pot_lib_dir, "descriptor", "mtpr_rt") if os.getenv("AI2POT_PATH") else ai2pot_lib_dir
 mtpr_rt_bind_cuda_so_path: str = os.path.join(mtpr_rt_lib_dir, "libmtpr_rt_bind_cuda.so")
-if (not IS_DARWIN) and torch.cuda.is_available() and os.path.exists(mtpr_rt_bind_cuda_so_path):
+if _LOAD_CUDA and os.path.exists(mtpr_rt_bind_cuda_so_path):
     torch.ops.load_library(mtpr_rt_bind_cuda_so_path)
     linearMtpToEFVOpRt = torch.ops.mtpr_rt.linearMtpToEFVOp_rt
     linearMtpToEFOpRt = torch.ops.mtpr_rt.linearMtpToEFOp_rt
@@ -219,7 +221,7 @@ else:
 mtpr_tt_lib_dir = (os.path.join(ai2pot_lib_dir, "descriptor", "mtpr_tt")
                    if os.getenv("AI2POT_PATH") else ai2pot_lib_dir)
 mtpr_tt_path = os.path.join(mtpr_tt_lib_dir, "libmtpr_tt_bind_cuda.so")
-if not IS_DARWIN and torch.cuda.is_available() and os.path.exists(mtpr_tt_path):
+if _LOAD_CUDA and os.path.exists(mtpr_tt_path):
     torch.ops.load_library(mtpr_tt_path)
     mtpr_tt = torch.ops.mtpr_tt
 else:
@@ -229,7 +231,7 @@ else:
 nnmtp_tt_lib_dir = (os.path.join(ai2pot_lib_dir, "descriptor", "nnmtp_tt")
                    if os.getenv("AI2POT_PATH") else ai2pot_lib_dir)
 nnmtp_tt_path = os.path.join(nnmtp_tt_lib_dir, "libnnmtp_tt_bind_cuda.so")
-if not IS_DARWIN and torch.cuda.is_available() and os.path.exists(nnmtp_tt_path):
+if _LOAD_CUDA and os.path.exists(nnmtp_tt_path):
     torch.ops.load_library(nnmtp_tt_path)
     nnmtp_tt = torch.ops.nnmtp_tt
 else:
@@ -239,7 +241,7 @@ else:
 nep_tt_lib_dir = (os.path.join(ai2pot_lib_dir, "descriptor", "nep_tt")
                    if os.getenv("AI2POT_PATH") else ai2pot_lib_dir)
 nep_tt_path = os.path.join(nep_tt_lib_dir, "libnep_tt_bind_cuda.so")
-if not IS_DARWIN and torch.cuda.is_available() and os.path.exists(nep_tt_path):
+if _LOAD_CUDA and os.path.exists(nep_tt_path):
     torch.ops.load_library(nep_tt_path)
     nep_tt = torch.ops.nep_tt
 else:
@@ -249,7 +251,7 @@ else:
 # 6. nnmtp_rt (optional, CUDA-only)
 nnmtp_rt_lib_dir:str = os.path.join(ai2pot_lib_dir, "descriptor", "nnmtp_rt") if os.getenv("AI2POT_PATH") else ai2pot_lib_dir
 nnmtp_rt_bind_cuda_so_path: str = os.path.join(nnmtp_rt_lib_dir, "libnnmtp_rt_bind_cuda.so")
-if (not IS_DARWIN) and torch.cuda.is_available() and os.path.exists(nnmtp_rt_bind_cuda_so_path):
+if _LOAD_CUDA and os.path.exists(nnmtp_rt_bind_cuda_so_path):
     torch.ops.load_library(nnmtp_rt_bind_cuda_so_path)
     nnMtpToEFVOpRt = torch.ops.nnmtp_rt.nnMtpToEFVOp_rt
     nnMtpToEFOpRt = torch.ops.nnmtp_rt.nnMtpToEFOp_rt
@@ -261,7 +263,7 @@ else:
 # 7. nep_rt (optional, CUDA-only)
 nep_rt_lib_dir:str = os.path.join(ai2pot_lib_dir, "descriptor", "nep_rt") if os.getenv("AI2POT_PATH") else ai2pot_lib_dir
 nep_rt_bind_cuda_so_path: str = os.path.join(nep_rt_lib_dir, "libnep_rt_bind_cuda.so")
-if (not IS_DARWIN) and torch.cuda.is_available() and os.path.exists(nep_rt_bind_cuda_so_path):
+if _LOAD_CUDA and os.path.exists(nep_rt_bind_cuda_so_path):
     torch.ops.load_library(nep_rt_bind_cuda_so_path)
     nepToEFVOpRt = torch.ops.nep_rt.nepToEFVOp_rt
     nepToEFOpRt = torch.ops.nep_rt.nepToEFOp_rt
