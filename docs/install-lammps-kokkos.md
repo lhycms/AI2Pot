@@ -12,9 +12,7 @@ Kokkos-enabled LAMMPS.
 1. Copy the AI2Pot Kokkos interface and build files into the LAMMPS source directory:
 
 ```bash
-$ cp AI2Pot/interface/lammps/AI2POT_RT/pair_ai2pot_rt_kokkos.h lammps/src
-$ cp AI2Pot/interface/lammps/AI2POT_RT/pair_ai2pot_rt_kokkos.cpp lammps/src
-$ cp AI2Pot/interface/lammps/AI2POT_RT/ai2pot_rt_lmp_api.h lammps/src
+$ cp -r AI2Pot/interface/lammps/AI2POT_RT/ lammps/src
 $ cp AI2Pot/interface/lammps/Makefile.mpi_rt_kk lammps/src/MAKE/
 $ cp AI2Pot/interface/lammps/ai2pot_rt_kk.mk lammps/src/MAKE/
 ```
@@ -30,6 +28,7 @@ $ cp AI2Pot/interface/lammps/ai2pot_rt_kk.mk lammps/src/MAKE/
 
 ```bash
 $ cd lammps/src
+$ make yes-AI2POT_RT
 $ make yes-kokkos
 $ make -j 16 mpi_rt_kk AI2POT_ROOT=$(python -c "import ai2pot, os; print(os.path.dirname(ai2pot.__file__))")
 ```
