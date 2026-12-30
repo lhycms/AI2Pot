@@ -418,7 +418,9 @@ class LitLinearMtp(LitPotentialBase):
             weight_decay: float = 0.0,
             use_tt: bool = False,
             use_cuda_graph: bool = False,
-            fused_optimizer: bool = False):
+            fused_optimizer: bool = False,
+            use_evo: bool = False,
+            evo_basis: str = "legendre"):
         super().__init__(
             type_map=type_map,
             umax_num_neigh_atoms=umax_num_neigh_atoms,
@@ -453,7 +455,9 @@ class LitLinearMtp(LitPotentialBase):
             zbl_typewise_factor=zbl_typewise_factor,
             zbl_cks_list=zbl_cks_list,
             zbl_dks_list=zbl_dks_list,
-            use_tt=use_tt)
+            use_tt=use_tt,
+            use_evo=use_evo,
+            evo_basis=evo_basis)
         
         self.register_buffer("conv_energy_tensor", self.model.conv_energy_tensor)
         self.register_buffer("conv_length_tensor", self.model.conv_length_tensor)

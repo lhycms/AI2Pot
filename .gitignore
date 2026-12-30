@@ -16,3 +16,5 @@ ai2pot.egg-info
 **/.agents
 **/.claude
 **/CLAUDE.md
+**/AGENTS.md
+**/skill*

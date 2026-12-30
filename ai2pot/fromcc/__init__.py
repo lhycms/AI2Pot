@@ -228,6 +228,16 @@ else:
     mtpr_tt = None
 
 
+mtpr_evo_lib_dir = (os.path.join(ai2pot_lib_dir, "descriptor", "mtpr_evo")
+                    if os.getenv("AI2POT_PATH") else ai2pot_lib_dir)
+mtpr_evo_path = os.path.join(mtpr_evo_lib_dir, "libmtpr_evo_bind_cuda.so")
+if _LOAD_CUDA and os.path.exists(mtpr_evo_path):
+    torch.ops.load_library(mtpr_evo_path)
+    mtpr_evo = torch.ops.mtpr_evo
+else:
+    mtpr_evo = None
+
+
 nnmtp_tt_lib_dir = (os.path.join(ai2pot_lib_dir, "descriptor", "nnmtp_tt")
                    if os.getenv("AI2POT_PATH") else ai2pot_lib_dir)
 nnmtp_tt_path = os.path.join(nnmtp_tt_lib_dir, "libnnmtp_tt_bind_cuda.so")

@@ -1,0 +1,11 @@
+--- a/ai2pot_cli/train.py
++++ b/ai2pot_cli/train.py
+@@ -417,6 +417,8 @@
+     elif model_type == "mtp":
+         model_kwargs = dict(
+             mtp_level=model_cfg["mtp_level"],
++            use_evo=model_cfg.get("use_evo", False),
++            evo_basis=model_cfg.get("evo_basis", "legendre"),
+             rmax=model_cfg["rmax"],
+             rmin=model_cfg.get("rmin", 0.0),
+         )

@@ -22,6 +22,7 @@ from typing import List, Optional, Tuple
 import torch
 import torch.nn as nn
 
+from ._evo import evo_tables
 from ._training_tt import training_loss_tt
 from ai2pot.fromcc import (mtpParamOp,
                            mtpr_tt,
@@ -51,7 +52,9 @@ class LinearMtp(nn.Module):
                  zbl_typewise_factor: float = 0.7,
                  zbl_cks_list: Optional[List[float]] = None,
                  zbl_dks_list: Optional[List[float]] = None,
-                 use_tt: bool = False):
+                 use_tt: bool = False,
+                 use_evo: bool = False,
+                 evo_basis: str = "legendre"):
         super(LinearMtp, self).__init__()
         
         if (mtp_level > 20):
@@ -70,20 +73,31 @@ class LinearMtp(nn.Module):
         self.rmin: float = rmin
         self.umax_num_neigh_atoms: int = umax_num_neigh_atoms
         self.fit_virial: bool = fit_virial
+        if use_evo and not use_tt:
+            raise ValueError("Evo requires use_tt=True")
+        if not use_evo and evo_basis != "legendre":
+            raise ValueError("evo_basis requires use_evo=True")
+        self.evo_basis = evo_basis
+        self.use_evo = use_evo
         self.use_tt = use_tt
         self.zbl_rmax: float = zbl_rmax
         self.zbl_typewise_factor: float = zbl_typewise_factor
         self._init_zbl_params(zbl_cks_list=zbl_cks_list,
                               zbl_dks_list=zbl_dks_list)
         
-        mtp_param_info: List[torch.Tensor] = mtpParamOp(self.mtp_level)
-        self.register_buffer(name="alpha_moments_count_tensor", tensor=mtp_param_info[0])
-        self.alpha_moments_count: int = mtp_param_info[0].item()
-        self.register_buffer(name="alpha_index_basic_tensor", tensor=mtp_param_info[1])
-        self.register_buffer(name="alpha_index_times_tensor", tensor=mtp_param_info[2])
-        self.register_buffer(name="alpha_moment_mapping_tensor", tensor=mtp_param_info[3])
-        self.register_buffer(name="nmus_tensor", tensor=mtp_param_info[6])
-        self.nmus: int = mtp_param_info[6].item()
+        if use_evo:
+            count, basic, products, mapping, channels = evo_tables(mtp_level, evo_basis)
+        else:
+            info = mtpParamOp(self.mtp_level)
+            count, basic, products, mapping = info[:4]
+            channels = info[6]
+        self.register_buffer("alpha_moments_count_tensor", count)
+        self.alpha_moments_count: int = count.item()
+        self.register_buffer("alpha_index_basic_tensor", basic)
+        self.register_buffer("alpha_index_times_tensor", products)
+        self.register_buffer("alpha_moment_mapping_tensor", mapping)
+        self.register_buffer("nmus_tensor", channels)
+        self.nmus: int = channels.item()
         self.num_descriptors: int = self.alpha_moment_mapping_tensor.size()[0]
         self.num_coeffs: int = self.ntypes * self.ntypes * self.nmus * self.chebyshev_size
         
@@ -174,6 +188,9 @@ class LinearMtp(nn.Module):
     
     @torch.jit.ignore
     def forward(self, *args, **kwargs):
+        if self.use_evo:
+            predict = self.predict_loss_evo_tt if self.fit_virial else self.predict_ef_loss_evo_tt
+            return predict(*args, **kwargs)
         if self.fit_virial:
             predict = self.predict_loss_tt if self.use_tt else self.predict_loss
         else:
@@ -334,6 +351,96 @@ class LinearMtp(nn.Module):
         return bmse_tensor, e_rmse_tensor, f_rmse_tensor
     
     
+    @torch.jit.ignore
+    def predict_loss_evo_tt(self,
+                        e_weight: float,
+                        f_weight: float,
+                        v_weight: float,
+                        betot_dft_tensor: torch.Tensor,
+                        bforce_dft_tensor: torch.Tensor,
+                        bvirial_dft_tensor: torch.Tensor,
+                        binum_tensor: torch.Tensor,
+                        bilist_tensor: torch.Tensor,
+                        bnumneigh_tensor: torch.Tensor,
+                        bfirstneigh_tensor: torch.Tensor,
+                        brcs_tensor: torch.Tensor,
+                        btypes_tensor: torch.Tensor,
+                        bnghost_tensor: torch.Tensor):
+        if not self.use_evo:
+            raise RuntimeError("Construct LinearMtp with use_evo=True")
+        if brcs_tensor.is_cuda:
+            return self.predict_loss_tt(
+                e_weight, f_weight, v_weight,
+                betot_dft_tensor, bforce_dft_tensor, bvirial_dft_tensor,
+                binum_tensor, bilist_tensor, bnumneigh_tensor,
+                bfirstneigh_tensor, brcs_tensor, btypes_tensor,
+                bnghost_tensor)
+        return self.predict_loss(
+            e_weight, f_weight, v_weight,
+            betot_dft_tensor, bforce_dft_tensor, bvirial_dft_tensor,
+            binum_tensor, bilist_tensor, bnumneigh_tensor,
+            bfirstneigh_tensor, brcs_tensor, btypes_tensor,
+            bnghost_tensor)
+
+    @torch.jit.ignore
+    def predict_ef_loss_evo_tt(self,
+                           e_weight: float,
+                           f_weight: float,
+                           betot_dft_tensor: torch.Tensor,
+                           bforce_dft_tensor: torch.Tensor,
+                           binum_tensor: torch.Tensor,
+                           bilist_tensor: torch.Tensor,
+                           bnumneigh_tensor: torch.Tensor,
+                           bfirstneigh_tensor: torch.Tensor,
+                           brcs_tensor: torch.Tensor,
+                           btypes_tensor: torch.Tensor,
+                           bnghost_tensor: torch.Tensor):
+        if not self.use_evo:
+            raise RuntimeError("Construct LinearMtp with use_evo=True")
+        if brcs_tensor.is_cuda:
+            return self.predict_ef_loss_tt(
+                e_weight, f_weight, betot_dft_tensor,
+                bforce_dft_tensor, binum_tensor, bilist_tensor,
+                bnumneigh_tensor, bfirstneigh_tensor, brcs_tensor,
+                btypes_tensor, bnghost_tensor)
+        return self.predict_ef_loss(
+            e_weight, f_weight, betot_dft_tensor,
+            bforce_dft_tensor, binum_tensor, bilist_tensor,
+            bnumneigh_tensor, bfirstneigh_tensor, brcs_tensor,
+            btypes_tensor, bnghost_tensor)
+
+    @torch.jit.export
+    def predict_efv_evo_tt(self,
+                    binum_tensor: torch.Tensor,
+                    bilist_tensor: torch.Tensor,
+                    bnumneigh_tensor: torch.Tensor,
+                    bfirstneigh_tensor: torch.Tensor,
+                    brcs_tensor: torch.Tensor,
+                    btypes_tensor: torch.Tensor,
+                    bnghost_tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        if not self.use_evo:
+            raise RuntimeError("Construct LinearMtp with use_evo=True")
+        return self.predict_efv(
+            binum_tensor, bilist_tensor, bnumneigh_tensor,
+            bfirstneigh_tensor, brcs_tensor, btypes_tensor,
+            bnghost_tensor)
+
+    @torch.jit.export
+    def predict_ef_evo_tt(self,
+                   binum_tensor: torch.Tensor,
+                   bilist_tensor: torch.Tensor,
+                   bnumneigh_tensor: torch.Tensor,
+                   bfirstneigh_tensor: torch.Tensor,
+                   brcs_tensor: torch.Tensor,
+                   btypes_tensor: torch.Tensor,
+                   bnghost_tensor: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if not self.use_evo:
+            raise RuntimeError("Construct LinearMtp with use_evo=True")
+        return self.predict_ef(
+            binum_tensor, bilist_tensor, bnumneigh_tensor,
+            bfirstneigh_tensor, brcs_tensor, btypes_tensor,
+            bnghost_tensor)
+
     @torch.jit.ignore
     def predict_loss_tt(self,
                         e_weight: float,
